@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 from datetime import datetime, timezone
@@ -77,11 +78,24 @@ class GammaClient:
         return [_parse_market(raw) for raw in raw_list]
 
     async def get_market(self, condition_id: str) -> Optional[Market]:
-        """Fetch a single market by condition ID or slug."""
+        """Resolve one activity condition ID to its Gamma market and outcome tokens."""
         try:
-            data = await self._get(f"/markets/{condition_id}")
-            if isinstance(data, dict):
-                return _parse_market(data)
+            if not condition_id:
+                return None
+            data = await self._get("/markets", params={"condition_ids": condition_id, "limit": 2})
+            if not isinstance(data, list) or len(data) != 1:
+                return None
+            row = data[0]
+            if not isinstance(row, dict) or row.get("conditionId", row.get("condition_id")) != condition_id:
+                return None
+            market = _parse_market(row)
+            if (
+                market.condition_id == condition_id
+                and market.token_id_yes
+                and market.token_id_no
+                and market.token_id_yes != market.token_id_no
+            ):
+                return market
         except Exception:
             logger.warning("Failed to fetch market %s", condition_id)
         return None
@@ -89,7 +103,7 @@ class GammaClient:
     async def get_market_price(self, token_id: str) -> Optional[float]:
         """Get the current mid price for an outcome token.
 
-        The Gamma /markets/{id} endpoint keys on condition/market id, so querying
+        The Gamma /markets/{id} endpoint keys on the numeric market id, so querying
         it with an outcome *token* id always misses and returns None. The CLOB
         midpoint endpoint (GET /midpoint?token_id=...) is the correct, no-auth
         source for a token's current price.
@@ -201,11 +215,32 @@ def _parse_market(raw: dict) -> Market:
     token_no = ""
     for t in tokens:
         outcome = str(t.get("outcome", "")).lower()
-        tid = str(t.get("token_id", t.get("tokenID", "")))
+        tid = t.get("token_id", t.get("tokenID", ""))
+        if not isinstance(tid, str) or not tid.strip():
+            continue
         if outcome == "yes":
             token_yes = tid
         elif outcome == "no":
             token_no = tid
+
+    if "clobTokenIds" in raw:
+        ids = raw["clobTokenIds"]
+        labels = raw.get("outcomes", [])
+        try:
+            ids = json.loads(ids) if isinstance(ids, str) else ids
+            labels = json.loads(labels) if isinstance(labels, str) else labels
+        except ValueError:
+            ids = labels = []
+        if (
+            isinstance(ids, list)
+            and len(ids) == 2
+            and all(isinstance(t, str) and t.strip() for t in ids)
+            and isinstance(labels, list)
+            and len(labels) == 2
+            and all(isinstance(label, str) and label.strip() for label in labels)
+            and labels[0].strip().casefold() != labels[1].strip().casefold()
+        ):
+            token_yes, token_no = reversed(ids) if labels[0].strip().lower() == "no" else ids
 
     try:
         volume_24h = float(raw.get("volume24hr", raw.get("volume_24h", 0)) or 0)
@@ -217,8 +252,8 @@ def _parse_market(raw: dict) -> Market:
     return Market(
         condition_id=str(raw.get("condition_id", raw.get("conditionId", raw.get("id", "")))),
         question=str(raw.get("question", raw.get("title", ""))),
-        token_id_yes=token_yes or str(raw.get("token_id_yes", "")),
-        token_id_no=token_no or str(raw.get("token_id_no", "")),
+        token_id_yes=token_yes or (raw["token_id_yes"].strip() if isinstance(raw.get("token_id_yes"), str) else ""),
+        token_id_no=token_no or (raw["token_id_no"].strip() if isinstance(raw.get("token_id_no"), str) else ""),
         resolve_time=_parse_resolve_time(raw),
         volume_24h=volume_24h,
         active=_as_bool(raw.get("active"), True),

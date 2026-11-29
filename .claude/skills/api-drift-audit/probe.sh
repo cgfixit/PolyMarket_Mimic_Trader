@@ -67,7 +67,7 @@ TOKEN_ID="$(grep -oE '"clobTokenIds"[^]]*' "$OUT/gamma_markets.json" 2>/dev/null
 
 # 4. Single market by condition id (gamma_client.py::get_market).
 if [ -n "$CONDITION_ID" ]; then
-  probe "gamma_market_single" "$GAMMA_API/markets/$CONDITION_ID"
+  probe "gamma_market_single" "$GAMMA_API/markets?condition_ids=$CONDITION_ID&limit=2"
 else
   echo "PROBE|gamma_market_single|SKIPPED|no conditionId in gamma_markets response"
   FAIL=1

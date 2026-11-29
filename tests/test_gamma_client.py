@@ -32,11 +32,36 @@ class TestGammaClient:
 
     @pytest.mark.asyncio
     async def test_get_market_returns_typed(self, gamma_client):
-        mock_data = {"condition_id": "c1", "question": "Q?", "volume24hr": 12000}
-        with patch.object(gamma_client, "_get", new_callable=AsyncMock, return_value=mock_data):
+        mock_data = [
+            {
+                "id": "42",
+                "conditionId": "c1",
+                "question": "Q?",
+                "volume24hr": 12000,
+                "clobTokenIds": '["n","y"]',
+                "outcomes": '["No","Yes"]',
+            }
+        ]
+        with patch.object(gamma_client, "_get", new_callable=AsyncMock, return_value=mock_data) as get:
             result = await gamma_client.get_market("c1")
+            get.assert_awaited_once_with("/markets", params={"condition_ids": "c1", "limit": 2})
+            assert (result.token_id_yes, result.token_id_no) == ("y", "n")
             assert isinstance(result, Market)
             assert result.volume_24h == 12000
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            [],
+            [{"conditionId": "other"}],
+            [{"id": "c1"}],
+            [{"conditionId": "c1"}] * 2,
+            [{"conditionId": "c1", "clobTokenIds": "bad"}],
+        ],
+    )
+    async def test_get_market_rejects_unverified_identity(self, gamma_client, rows):
+        with patch.object(gamma_client, "_get", new_callable=AsyncMock, return_value=rows):
+            assert await gamma_client.get_market("c1") is None
 
     @pytest.mark.asyncio
     async def test_get_market_error_returns_none(self, gamma_client):
@@ -194,3 +219,57 @@ class TestResolveTimeIsUtc:
         result = _parse_resolve_time({"endDate": "2026-07-21T01:44:14+02:00"})
         assert result is not None
         assert result.timestamp() == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("lookup", ["match", "empty", "wrong_condition", "wrong_token", "ambiguous"])
+async def test_activity_buy_requires_matching_gamma_market_and_token(tmp_path, lookup):
+    from polymarket_copier.api.clob_client import ClobClient
+    from polymarket_copier.config import AppConfig
+    from polymarket_copier.core.copier import CopyTrader
+    from polymarket_copier.core.monitor import _parse_trade_event
+    from polymarket_copier.core.portfolio import PortfolioManager
+    from polymarket_copier.core.risk_manager import RiskConfig, RiskManager
+
+    condition = "0x" + "a" * 64
+    activity = dict(
+        id="paper-buy",
+        type="TRADE",
+        side="BUY",
+        conditionId=condition,
+        asset="123",
+        price=0.5,
+        size=100,
+        timestamp=time.time(),
+    )
+    event = _parse_trade_event("0xwallet", activity)
+    assert event is not None
+    market = dict(
+        id="9876", conditionId=condition, clobTokenIds='["123","456"]', outcomes='["Yes","No"]', volume24hr=50000
+    )
+    rows = {
+        "match": [market],
+        "empty": [],
+        "ambiguous": [market, market],
+        "wrong_condition": [dict(market, conditionId="other")],
+        "wrong_token": [dict(market, clobTokenIds='["789","456"]')],
+    }[lookup]
+    config = AppConfig(mode="paper", bankroll=10000)
+    portfolio = PortfolioManager(str(tmp_path / "paper.db"))
+    await portfolio.init()
+    clob = ClobClient(config)
+    gamma = GammaClient()
+    try:
+        copier = CopyTrader(RiskManager(RiskConfig(), bankroll=config.bankroll), portfolio, clob, gamma, config)
+        with (
+            patch.object(gamma, "_get", AsyncMock(return_value=rows)) as get,
+            patch.object(gamma, "get_market_price", AsyncMock(return_value=0.5)),
+            patch.object(gamma, "get_market_fee_rate", AsyncMock(return_value=0.02)),
+        ):
+            await copier.handle_trade_event(event)
+            get.assert_awaited_once_with("/markets", params={"condition_ids": condition, "limit": 2})
+        positions = await portfolio.get_open_positions()
+        assert [(p.market_id, p.token_id) for p in positions] == ([(condition, "123")] if lookup == "match" else [])
+    finally:
+        await portfolio.close()
+        await clob.close()
+        await gamma.close()
