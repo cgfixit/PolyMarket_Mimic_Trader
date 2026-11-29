@@ -89,16 +89,18 @@ TP/SL fallback that speeds up when the WebSocket is down.
 
 Facts that contradict naive assumptions:
 
-- `DataClient` is not on the live path. The monitor and tracker each do their own fetching with
-  their own rate limiters and sessions.
+- The `DataClient` class is not constructed on the runtime path. Tracker discovery and
+  wallet polling call `data_client.py::leaderboard_rows` (`/v2/leaderboard`) and
+  `wallet_rows` (`/v2/activity`), each with its own session and limiter.
 - Polling has deliberate jitter and per-wallet phase offsets (front-run resistance, tag H17).
   Don't "simplify" the interval math.
 - Two logger naming styles coexist: `"polymarket_copier"` (configured by `setup_logger`) and
   `__name__`-based loggers in monitor/risk_manager/tracker. The latter are *children* of the
   former (`polymarket_copier.core.…`), so their records propagate to the configured JSON
   handlers — both styles land in the same log output (verified empirically 2026-07-08).
-- `main.py` is essentially untested (only the geoblock preflight has tests). Treat any change
-  to its wiring as high-risk and add at least a smoke test.
+- `main.py` startup wiring is only partly tested. `tests/test_main.py` covers the geoblock
+  preflight, the live-mode refusal, and discovery-without-wallets supervision. Treat any
+  change to its wiring as high-risk and add at least a smoke test.
 
 ## Money math — structural facts
 
@@ -108,7 +110,11 @@ Numbers below live in `config.py`; the *structure* is what you must not break.
   `(4.0·sharpe + 3.5·consistency + 2.5·recency) / 10` (`core/tracker.py::TraderScorer.score`,
   verified at commit `fc65b31`),
   with a Sharpe cap, small-sample shrinkage, and an **expectancy** eligibility gate
-  (win-rate is only a soft debug check). Read `tracker.py` in full before touching scoring.
+  (win-rate is only a soft debug check). The inputs are quantity-aware as of PR #175
+  (`ca09179`): `_compute_trader_stats` books one ROI per inventory cycle, a sell or redeem
+  consumes only the shares it names, and unpaired sells, income cash, and still-open cost
+  stay off that ROI (`unpaired_sell_*`, `income_usdc`, `worthless_expiry_uncertainty_usdc`).
+  Open inventory is not a realized loss. Read `tracker.py` in full before touching scoring.
 - **TP/SL is owned exclusively by `RiskManager._compute_thresholds()`** — it is range-relative
   (fractions of the remaining distance to 1.0 / 0.0) with a low-entry TP taper below the
   low-entry threshold, adaptive minimums near the 0/1 extremes, a minimum reward:risk cap on SL
@@ -161,7 +167,7 @@ prevents it. Anchors are symbol names — grep them; line numbers rot.
 
 | Mistake | Rule | Anchor |
 |---|---|---|
-| Treating `close_position()` returning `None` as an error, or "cleaning up" the SQL | `None` means another path already closed it — skip `record_exit`/metrics. The `AND status='open'` clause + rowcount check IS the double-close guard | `portfolio.py::close_position` (guard itself has no tag; the `C4` comment documenting it lives in the caller, `copier.py`) |
+| Treating `close_position()` returning `None` as an error, or committing the position update apart from its tax lot | `None` means the open row was not updated (already closed or changed) — skip `record_exit`/metrics. The update and `realized_lots` insert are one transaction under `_write_lock`; a failed insert or a zero-row update rolls back. Paper mode also checks `is_position_open` before a simulated SELL, because the exit lock does not cover a sweep that is still awaiting its quote (PR #176) | `portfolio.py::close_position`, `copier.py::_exit_position_locked` |
 | Resetting the daily-loss window in local time | The window resets at **UTC** midnight via `_midnight_utc()`; `time.mktime`-style local math is wrong on non-UTC hosts | `risk_manager.py::_maybe_reset_daily_window` |
 | Assuming every loss advances the cooldown streak | Only `STOP_LOSS`/`TRAILING_STOP` (and reason-less) losses count; `SOURCE_EXIT`/`TIME_EXIT` don't; any win resets the streak | `risk_manager.py::_update_cooldown` |
 | Checking the trading halt on exit instead of entry | `is_trading_halted()` gates **entries** (with conservative unrealized PnL); exits must always be allowed to proceed | `risk_manager.py::is_trading_halted` |

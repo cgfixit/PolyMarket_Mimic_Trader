@@ -2,11 +2,11 @@
 [![CodeQL – PolyMarket Mimic Trader](https://github.com/CGFixIT/PolyMarket_Mimic_Trader/actions/workflows/codeql.yml/badge.svg)](https://github.com/CGFixIT/PolyMarket_Mimic_Trader/actions/workflows/codeql.yml)
 [![CI](https://github.com/CGFixIT/PolyMarket_Mimic_Trader/actions/workflows/ci.yml/badge.svg)](https://github.com/CGFixIT/PolyMarket_Mimic_Trader/actions/workflows/ci.yml)
 
-A Python copy-trading bot that monitors the most successful traders on [Polymarket](https://polymarket.com), identifies their new trades in real time, and copies them with conservative, range-relative risk management designed specifically for prediction markets.
+A Python copy-trading bot that monitors traders on [Polymarket](https://polymarket.com), polls their wallets for new trades, and copies them with conservative, range-relative risk management designed specifically for prediction markets.
 
-## Why This Exists 
+## Why This Exists
 
-Only ~7.6% of Polymarket wallets are profitable, and academic research (Gómez-Cram, Guo, Jensen & Kung, SSRN #6617059, Apr 2026) finds that the ~3% of accounts with genuine, persistent skill earn it largely by reacting to public news *faster* than the market — an edge tied to speed of execution, not just strategy, that a bot mirroring trades seconds later is not guaranteed to inherit. This bot identifies historically strong traders via risk-adjusted scoring (not raw PnL) and mirrors their entries with tighter, range-relative risk controls, but treat leaderboard rank as a *candidate filter*, not a proven, copyable edge — validate with paper mode and your own measurement before risking real capital. See `PROFITABILITY_ANALYSIS_2026.md` for a full analysis.
+Leaderboard rank is a candidate filter. It is not a measurement of delayed copy-trade returns. As recorded in `docs/PR_75_76_77_CLAIMS_NOTEPAD.md` (checked 2026-07-03, not re-fetched for this note): a secondary write-up cites a Dune figure that about 7.6% of Polymarket wallets are profitable, and this repository has not rechecked that dashboard; Gómez-Cram, Guo, Jensen & Kung (SSRN #6617059, posted April 2026) report that about 3.14% of accounts in their sample show persistent skill, largely by reacting to public news faster than the market. That result describes those accounts' own trading. This bot scores wallets with the risk-adjusted rules below and mirrors entries only in paper mode until you measure the copy path yourself. See `PROFITABILITY_ANALYSIS_2026.md`.
 
 ## Real-Money Status
 
@@ -15,11 +15,14 @@ Paper mode is the only supported (well... recommended) runtime mode. `polymarket
 ## How It Works
 
 ```
-1. DISCOVER   Fetch the Polymarket leaderboard, score traders by
-              a weighted sum of capped Sharpe, consistency, and recency
-              (not raw PnL)
-              Dual-window filter: traders must rank in both all-time
-              and recent 30-day windows to qualify
+1. DISCOVER   Fetch the v2 leaderboard and score traders by a weighted
+              sum of capped Sharpe, consistency, and recency (not raw PnL).
+              ROI is one fraction per inventory cycle: a sell consumes
+              only the shares it closes. Unpaired sells, income cash, and
+              still-open cost stay off that ROI.
+              Dual-window filter: a wallet must appear on both the all-time
+              board and the recent window (recent_window_days, default 30),
+              which the client sends as time_period=month.
 
 2. MONITOR    Poll tracked wallets every 8s for new BUY trades
               WebSocket feeds real-time prices for open positions
@@ -55,10 +58,11 @@ Polymarket tokens are bounded in [0, 1]. Flat-percentage TP/SL breaks at extreme
 
 ### Risk-Adjusted Trader Scoring
 
-Traders are ranked by the weighted sum `(4.0 * Sharpe_proxy + 3.5 * Consistency + 2.5 * Recency_weight) / 10`, not a product and not raw PnL. This filters out lucky concentrated bettors in favor of consistently profitable traders across many markets. Additional guards:
+Traders are ranked by the weighted sum `(4.0 * Sharpe_proxy + 3.5 * Consistency + 2.5 * Recency_weight) / 10`, not a product and not raw PnL (`tracker.py::TraderScorer.score`). Additional guards:
 - Sharpe proxy capped at 3.0 and shrunk for small samples to prevent outlier amplification
-- Traders must rank in both the all-time and trailing 30-day leaderboard windows
+- A wallet must appear on both the all-time leaderboard and the recent window (`recent_window_days`, default 30). That window is sent as Polymarket `time_period=month` (`tracker.py::_leaderboard_time_period`)
 - Consistency uses win rate × log(sample size); positive expectancy is a separate eligibility gate
+- Source-wallet ROI is one fraction per inventory cycle, a market and token from flat back to flat (`tracker.py::_compute_trader_stats`, PR #175). Buys open FIFO lots. A sell or redemption consumes only `min(sold, lot.shares)` and leaves the rest open. Split fills of one cycle share one cost denominator. Unmatched sells (`unpaired_sell_shares`), reward, income, yield, and rebate cash (`income_usdc`), and still-open cost (`worthless_expiry_uncertainty_usdc`, `open_shares`) stay off that ROI. Open cost is unresolved inventory, so a worthless expiry that emits no redeem can leave the observed win rate high. Score weights and the expectancy gate are unchanged.
 
 ### Fractional Kelly Sizing (opt-in, off by default)
 
@@ -77,7 +81,7 @@ polymarket_copier/
 ├── main.py                    # Async CLI entrypoint, startup sequence, supervisor loops
 ├── config.py                  # Pydantic v2 settings from .env + config.yaml
 ├── api/
-│   ├── data_client.py         # Polymarket Data API (leaderboard, wallet activity)
+│   ├── data_client.py         # v2 leaderboard/activity reads; the DataClient class is not constructed at runtime
 │   ├── gamma_client.py        # Gamma API (markets, resolve times, prices)
 │   └── clob_client.py         # CLOB API (order placement, depth checks, paper fills)
 ├── core/
@@ -116,7 +120,7 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-For paper mode, no private key or API credentials are needed. Keep any future credentials in an untracked `.env`; never commit them:
+Paper mode needs no private key or API credentials. Leave the key fields blank. `run_bot` refuses `mode == "live"` before it creates an order session, so filling these in does not enable trading. If a future build grows a live path, keep credentials in an untracked `.env` and never commit them:
 
 ```env
 POLY_PRIVATE_KEY=       # Your Polygon wallet private key (live mode only)
@@ -188,7 +192,7 @@ The bot enforces multiple layers of protection:
 14. **Source exit mirroring** — exits when the tracked trader exits (aligns holding period)
 15. **Rate-limited poll path** — `AsyncLimiter` gates REST polls to prevent 429s
 16. **Cost-adjusted synthetic paper fills** — deterministic full fills apply modeled slippage + taker fee; they do not model live book depth, partial fills, or no-fills
-17. **Concurrent exit lock** — per-position `asyncio.Lock` prevents double-SELL race between WebSocket tick and poll sweep
+17. **Single paper close** — a per-position `asyncio.Lock` skips a second exit while one is in progress. Paper mode also checks `PortfolioManager.is_position_open` before a simulated SELL, so a sweep whose quote returns after a tick has already closed the row does not sell those shares again. `get_position` still returns closed rows. The position update and its tax-lot insert commit together under `_write_lock`; a failed insert rolls both back (`copier.py::_exit_position_locked`, `portfolio.py::close_position`, PR #176)
 18. **Entry-cap reservation** — a global lock protects the count check and pending-entry reservation; order I/O and DB writes run outside it
 19. **Fee-aware copy gate** — sizing runs first, then post-fee edge is checked and shares are reduced to fit the all-in entry budget
 20. **Wallet address normalization** — all Ethereum addresses lowercased at ingestion to prevent case-mixing dict lookup misses
@@ -261,7 +265,8 @@ Polymarket Data API                    Polymarket CLOB WebSocket
        │                                        │
        ▼                                        ▼
   PortfolioManager (SQLite)          PortfolioManager (SQLite)
-  (persist open position)            (mark closed, record PnL)
+  (persist open position)            (close or reduce, and insert the
+                                      tax lot, in one transaction)
 ```
 
 ### Startup Sequence

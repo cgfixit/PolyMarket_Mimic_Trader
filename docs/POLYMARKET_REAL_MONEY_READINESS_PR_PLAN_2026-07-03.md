@@ -11,13 +11,21 @@ This bot should be modernized as a realistic paper/research demo first. Real-mon
 - PR 1 is implemented on main: current leaderboard/API shape, tradability gates, and documented WebSocket heartbeat are handled.
 - PR 2 is mostly implemented on main: paper fills/copy gates use the price-shaped fee curve and CLOB fee metadata where available. Remaining work is recorded-book replay with size-aware VWAP, partial fills, and no-fills.
 - PR 3 is partially implemented on main: legacy `signature_type`/`funder` config and live geoblock preflight exist. Remaining work is migration to the current official `polymarket-client`, exact Deposit Wallet/Relayer and L1/L2 contract tests, minimal-fund live auth testing, and venue/legal sign-off.
-- PR 4 remains the real go-live gate. Initial paper-only slices now exist: a synthetic-fixture held-out evaluator (`75d33e4`) and a decision timing/skip summary (`6db5fef`). They do not supply real captured inputs, book-depth replay, income-classified trader metrics, authoritative fill reconciliation, or profitability evidence.
+- PR 4 remains the real go-live gate. Initial paper-only slices now exist: a synthetic-fixture held-out evaluator (`75d33e4`) and a decision timing/skip summary (`6db5fef`). They do not supply real captured inputs, book-depth replay, an income split in those reports, authoritative fill reconciliation, or profitability evidence.
+
+## Status note (2026-11-29)
+
+Pinned to `origin/main` `543970e886c54065ce204443f066cc3a3233a6a5`. The 2026-09-21 block above is a snapshot. Where it disagrees with this note, this note matches the code at that commit.
+
+- Paper discovery and polling read `/v2/leaderboard` and `/v2/activity` (`data_client.py::leaderboard_rows`, `wallet_rows`). The dual window is all-time plus `recent_window_days` (default 30). `tracker.py::_leaderboard_time_period` sends that 30-day window as `time_period=month`. A refresh does not query day, week, and month together.
+- `tracker.py::_compute_trader_stats` separates matched-cycle ROI from unpaired sells, income cash, and open cost (PR #175, `ca09179`). `replay.py::build_heldout_report` and `scripts/paper_metrics_report.py` still do not emit that split. Worthless expiries are still not realized losses. Replay time separation is the fixture check that `source_timestamp` must be strictly after `training_end_timestamp`. The replay module does not fetch v2.
+- PR #176 (`543970e`) makes a paper close a single simulated SELL and one SQLite transaction for the position update plus tax lot. `main.py::run_bot` still raises `ConfigError` when `config.mode == "live"`.
 
 ## PR 1: API Drift And Tradability Fixes
 
 Implemented scope:
 
-- Wallet discovery now reads `GET /v2/leaderboard` using the `day`, `week`, `month`, and `all` periods. Read the wallet from `user_id` and the display name from `user_name`.
+- Wallet discovery reads `GET /v2/leaderboard`. The runtime dual window is `ALL` plus the mapped recent window (default 30 days, sent as `month`). The client can map `day`, `week`, and `month` when asked; a normal refresh does not request all four. Wallet lookup accepts `user_id`, then older `proxyWallet` / `name` / `address` fields (`tracker.py::_leaderboard_address`). Display name prefers `user_name`.
 - Scoring and polling read `GET /v2/activity` and follow the page cursor up to their configured row limits.
 - Use the current public market WebSocket URL and subscription schema.
 - Send Polymarket's application-level WebSocket heartbeat payload.
