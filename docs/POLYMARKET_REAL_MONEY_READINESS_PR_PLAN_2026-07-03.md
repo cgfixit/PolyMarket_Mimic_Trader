@@ -17,9 +17,8 @@ This bot should be modernized as a realistic paper/research demo first. Real-mon
 
 Implemented scope:
 
-- Use the current Data API leaderboard path: `GET /v1/leaderboard`.
-- Map internal leaderboard windows to Polymarket's current `DAY`, `WEEK`, `MONTH`, `ALL` enum.
-- Read current leaderboard wallet/user fields: `proxyWallet`, `userName`.
+- Wallet discovery now reads `GET /v2/leaderboard` using the `day`, `week`, `month`, and `all` periods. Read the wallet from `user_id` and the display name from `user_name`.
+- Scoring and polling read `GET /v2/activity` and follow the page cursor up to their configured row limits.
 - Use the current public market WebSocket URL and subscription schema.
 - Send Polymarket's application-level WebSocket heartbeat payload.
 - Parse Gamma market tradability fields.

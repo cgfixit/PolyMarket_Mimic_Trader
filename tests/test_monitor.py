@@ -9,6 +9,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.conftest import activity_page
+
 from polymarket_copier.core.monitor import (
     PriceTick,
     TradeEvent,
@@ -482,7 +484,7 @@ class _FakeSessionMonitor:
 
     def get(self, url, params=None):
         self.requests.append((url, params))
-        return _FakeRespMonitor(self._data)
+        return _FakeRespMonitor(activity_page(self._data, params["user"]))
 
 
 class TestRateLimiterOnPollPath:
@@ -537,8 +539,7 @@ class TestRateLimiterOnPollPath:
             "user": "0xwhale",
             "limit": 50,
             "type": "TRADE",
-            "sortBy": "TIMESTAMP",
-            "sortDirection": "DESC",
+            "sort_direction": "DESC",
         }
 
     @pytest.mark.asyncio

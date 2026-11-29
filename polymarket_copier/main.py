@@ -12,6 +12,7 @@ from typing import Literal, Optional
 
 import aiohttp
 
+from polymarket_copier.api.data_client import DataAPIError
 from polymarket_copier.api.clob_client import ClobClient
 from polymarket_copier.api.gamma_client import GammaClient
 from polymarket_copier.config import ConfigError, load_config, validate_live_config
@@ -175,10 +176,20 @@ async def run_bot(config_path: Optional[str] = None, mode: Optional[Literal["pap
         recent_window_days=config.trader_selection.recent_window_days,
     )
     tracker = TrackerClient(config=tracker_cfg, session=shared_session)
-    top_traders = await tracker.refresh()
+    try:
+        top_traders = await tracker.refresh()
+    except (DataAPIError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        logger.error("Trader discovery unavailable: %s", exc)
+        if not startup_positions:
+            await portfolio.close()
+            await gamma_client.close()
+            await clob_client.close()
+            await shared_session.close()
+            raise
+        top_traders = []
     _update_tracker_metrics(tracker)
 
-    if not top_traders:
+    if not top_traders and not startup_positions:
         logger.error("No suitable traders found. Check trader_selection thresholds.")
         await portfolio.close()
         await gamma_client.close()
@@ -196,6 +207,7 @@ async def run_bot(config_path: Optional[str] = None, mode: Optional[Literal["pap
 
     monitor = TradeMonitor(
         tracked_wallets=wallets,
+        open_tokens=tuple(p.token_id for p in startup_positions),
         on_trade=copier.handle_trade_event,
         on_price=copier.handle_price_tick,
         poll_interval=config.polling_interval_seconds,
@@ -278,7 +290,11 @@ async def run_bot(config_path: Optional[str] = None, mode: Optional[Literal["pap
                 except Exception as exc:
                     logger.warning("Bankroll resync failed: %s", exc)
             if tracker.needs_rebalance:
-                new_traders = await tracker.refresh()
+                try:
+                    new_traders = await tracker.refresh()
+                except (DataAPIError, aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                    logger.warning("Trader refresh unavailable: %s", exc)
+                    new_traders = []
                 if new_traders:
                     await monitor.set_wallets([t.stats.address for t in new_traders])
                     copier.update_tracker_win_rates({t.stats.address: t.stats.win_rate for t in new_traders})

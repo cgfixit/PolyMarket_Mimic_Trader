@@ -27,7 +27,7 @@ from polymarket_copier.core.monitor import TradeMonitor
 from polymarket_copier.core.portfolio import PortfolioManager
 from polymarket_copier.core.risk_manager import RiskConfig, RiskManager
 from polymarket_copier.models.types import Market
-from tests.conftest import FakeSession
+from tests.conftest import ActivitySession
 
 
 # ─── Fake HTTP helpers ────────────────────────────────────────────────────────
@@ -107,7 +107,7 @@ class TestAPIErrorResilience:
         """An HTTP 500 from the Data API must log a warning and return without crashing
         the poll loop or raising an unhandled exception."""
         monitor, _copier = wired
-        session = FakeSession(status=500)
+        session = ActivitySession(status=500)
 
         with caplog.at_level(logging.WARNING):
             await monitor._poll_wallet(session, "0xwhale")  # must not raise
@@ -121,7 +121,7 @@ class TestAPIErrorResilience:
         """An HTTP 429 (rate-limit) response is treated the same as any other non-200:
         log a warning and skip the cycle without crashing."""
         monitor, _copier = wired
-        session = FakeSession(status=429)
+        session = ActivitySession(status=429)
 
         with caplog.at_level(logging.WARNING):
             await monitor._poll_wallet(session, "0xwhale")
@@ -132,7 +132,7 @@ class TestAPIErrorResilience:
     async def test_empty_api_response_produces_no_trade_events(self, wired):
         """An empty list from the Data API (no recent activity) must not trigger any copies."""
         monitor, copier = wired
-        session = FakeSession(data=[])
+        session = ActivitySession(data=[])
 
         await monitor._poll_wallet(session, "0xwhale")
 
@@ -145,7 +145,7 @@ class TestAPIErrorResilience:
         malformed = [
             {"id": "bad-1", "type": "trade", "side": "BUY"},  # missing price/size/market
         ]
-        session = FakeSession(data=malformed)
+        session = ActivitySession(data=malformed)
 
         with caplog.at_level(logging.WARNING):
             await monitor._poll_wallet(session, "0xwhale")
@@ -159,7 +159,7 @@ class TestAPIErrorResilience:
         non_trade = [
             {"id": "dep-1", "type": "deposit", "amount": "1000"},
         ]
-        session = FakeSession(data=non_trade)
+        session = ActivitySession(data=non_trade)
 
         await monitor._poll_wallet(session, "0xwhale")
 
@@ -169,7 +169,7 @@ class TestAPIErrorResilience:
         """Two poll cycles returning the same trade ID must open exactly one position
         (deduplication via _seen_trade_ids)."""
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
 
         await monitor._poll_wallet(session, "0xwhale")
         await monitor._poll_wallet(session, "0xwhale")
@@ -201,7 +201,7 @@ class TestWSChaos:
         monitor, copier = wired
         monitor._subscribed_tokens.add("tok-a")
         # Open a position first so the subscription is active.
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         ticks_received = []
@@ -222,7 +222,7 @@ class TestWSChaos:
         """A WS price < 0.0 must also be filtered."""
         monitor, copier = wired
         monitor._subscribed_tokens.add("tok-a")
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         ticks_received = []
@@ -263,7 +263,7 @@ class TestWSChaos:
         Entry=0.50 → TP ≈ 0.70. A tick at 0.99 is well above TP.
         """
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
         assert await copier.portfolio.position_count() == 1
 
@@ -280,7 +280,7 @@ class TestWSChaos:
         Entry=0.50 → SL ≈ 0.50 - 0.50*0.25 = 0.375. A tick at 0.10 is well below SL.
         """
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
         assert await copier.portfolio.position_count() == 1
 
@@ -295,7 +295,7 @@ class TestWSChaos:
         """A WS message containing both a price_change and an unknown event type
         for the same token must process the price_change and ignore the unknown."""
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         mixed = json.dumps(
@@ -369,8 +369,8 @@ class TestConcurrencyInvariants:
             }
         ]
 
-        session_w1 = FakeSession(activity_w1)
-        session_w2 = FakeSession(activity_w2)
+        session_w1 = ActivitySession(activity_w1)
+        session_w2 = ActivitySession(activity_w2)
 
         await asyncio.gather(
             monitor._poll_wallet(session_w1, "0xwhale1"),
@@ -426,8 +426,8 @@ class TestConcurrencyInvariants:
                 "timestamp": 1_700_000_000,
             }
         ]
-        s1 = FakeSession(same_token_activity_w1)
-        s2 = FakeSession(same_token_activity_w2)
+        s1 = ActivitySession(same_token_activity_w1)
+        s2 = ActivitySession(same_token_activity_w2)
 
         await asyncio.gather(
             monitor._poll_wallet(s1, "0xwhale1"),
@@ -445,7 +445,7 @@ class TestConcurrencyInvariants:
         """The same trade event received in two consecutive polls (same wallet, same trade ID)
         must be deduplicated by _seen_trade_ids so only ONE position is opened."""
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
 
         await monitor._poll_wallet(session, "0xwhale")
         await monitor._poll_wallet(session, "0xwhale")

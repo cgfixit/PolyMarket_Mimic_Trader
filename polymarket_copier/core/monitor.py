@@ -38,11 +38,12 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
+from typing import Awaitable, Callable, Dict, List, Optional, Set
 
 import aiohttp
 from aiolimiter import AsyncLimiter
 
+from polymarket_copier.api.data_client import DataAPIError, wallet_rows
 from polymarket_copier.utils.activity import (
     activity_id,
     activity_market_id,
@@ -157,8 +158,9 @@ class TradeMonitor:
         ws_max_backoff: float = _WS_MAX_BACKOFF,
         poll_jitter: float = _POLL_JITTER_SEC,
         jitter_seed: Optional[int] = None,
+        open_tokens: tuple[str, ...] = (),
     ):
-        if not tracked_wallets:
+        if not tracked_wallets and not open_tokens:
             raise ValueError("tracked_wallets must be non-empty.")
 
         self._wallets: List[str] = [w.lower() for w in tracked_wallets]
@@ -220,7 +222,7 @@ class TradeMonitor:
         self._primed_wallets: Set[str] = set() if prime_on_start else set(self._wallets)
 
         # Token IDs currently subscribed in the WebSocket
-        self._subscribed_tokens: Set[str] = set()
+        self._subscribed_tokens: Set[str] = set(open_tokens)
         # Snapshot of what was last sent in a subscription message.
         # _maybe_update_subscription diffs against this to avoid redundant sends.
         self._last_subscribed: Set[str] = set()
@@ -538,26 +540,13 @@ class TradeMonitor:
         wallet: str,
     ) -> None:
         """Fetch recent activity for a single wallet and emit TradeEvents for new trades."""
-        url = f"{self._data_api_base}/activity"
-        params: Dict[str, Any] = {
-            "user": wallet,
-            "limit": _MAX_TRADES_PER_POLL,
-            "type": "TRADE",
-            "sortBy": "TIMESTAMP",
-            "sortDirection": "DESC",
-        }
-
-        async with self._rate_limiter, session.get(url, params=params) as resp:
-            if resp.status != 200:
-                logger.warning(
-                    "Data API returned %d %s for wallet %s",
-                    resp.status,
-                    resp.reason,
-                    wallet[:10],
-                )
-                return
-
-            activity: List[dict] = await resp.json()
+        try:
+            activity = await wallet_rows(
+                session, self._data_api_base, wallet, _MAX_TRADES_PER_POLL, "TRADE", self._rate_limiter
+            )
+        except DataAPIError as exc:
+            logger.warning("Wallet activity unavailable: %s", exc)
+            return
 
         # COLD-START GUARD: the very first poll for a wallet only seeds the
         # baseline of already-seen trades. Acting on it would copy a backlog of
@@ -637,7 +626,9 @@ def _parse_trade_event(wallet: str, raw: dict) -> Optional[TradeEvent]:
         side_raw = activity_side(raw)
         price = float(raw.get("price", 0))
         size = activity_notional_usdc(raw)
-        outcome = raw.get("outcomeLabel", "YES" if raw.get("outcomeIndex", 0) == 0 else "NO")
+        outcome = raw.get("outcome") or raw.get(
+            "outcomeLabel", "YES" if str(raw.get("outcome_index", raw.get("outcomeIndex", 0))) == "0" else "NO"
+        )
 
         # A malformed string raises ValueError and drops the event below; an
         # unsupported type falls back to now (the staleness gate then sees age 0).
@@ -670,7 +661,7 @@ def _parse_trade_event(wallet: str, raw: dict) -> Optional[TradeEvent]:
             price=price,
             size_usdc=size,
             timestamp=ts,
-            transaction_hash=str(raw.get("transactionHash", "")),
+            transaction_hash=str(raw.get("transaction_hash", raw.get("transactionHash", ""))),
         )
 
     except (KeyError, ValueError, TypeError) as exc:

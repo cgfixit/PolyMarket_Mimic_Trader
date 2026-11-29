@@ -246,3 +246,33 @@ class TestBotShutdown:
                 task.cancel()
             await asyncio.gather(*remaining, return_exceptions=True)
             await original_close()
+
+
+@pytest.mark.parametrize("status", [200, 503])
+async def test_discovery_without_wallets_still_supervises_open_lot(tmp_path, monkeypatch, status):
+    from polymarket_copier.core.monitor import TradeMonitor
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("polymarket_copier.main.load_config", lambda **_: AppConfig(mode="paper"))
+    store = PortfolioManager("data/positions.db")
+    await store.init()
+    risk = RiskManager(RiskConfig(), 500)
+    lot = await risk.build_position("paper-lot", "condition", "outcome", "demo", 0.5, 1)
+    await store.open_position(lot)
+    await store.close()
+    session = FakeSession({"data": [], "pagination": {"next_cursor": None}}, status=status)
+    session.closed = False
+    session.close = AsyncMock()
+    monkeypatch.setattr("polymarket_copier.main.aiohttp.ClientSession", lambda **_: session)
+    monkeypatch.setattr("polymarket_copier.main.aiohttp.TCPConnector", MagicMock())
+    monkeypatch.setattr("polymarket_copier.main._install_shutdown_handlers", lambda *_: None)
+    observed = []
+
+    async def observe(monitor):
+        observed.append((list(monitor._wallets), set(monitor._subscribed_tokens)))
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(TradeMonitor, "run", observe)
+    await asyncio.wait_for(run_bot(mode="paper"), timeout=3)
+    assert observed == [([], {"outcome"})]
+    session.close.assert_awaited_once()
