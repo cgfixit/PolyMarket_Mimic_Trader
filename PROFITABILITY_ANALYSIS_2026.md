@@ -3,7 +3,18 @@
 Formerly `PROFITABILITY_ANALYSIS_JUNE_2026.md`.
 
 **Original analysis updated:** 2026-07-20
-**Repo snapshot rechecked:** 2026-09-21, `origin/main` at `120d7893cb6417a93da6f9fbd8f6a746a05f688b`. Prior rechecks: 2026-09-15 at `5bb13af`; 2026-09-11 at `d603c16` (PR #149); 2026-08-21 at `13b6563` / `de8eaf8` (PR #143); 2026-08-08 at `24321e8`.
+**Repo snapshot rechecked:** 2026-11-29, `origin/main` at `543970e886c54065ce204443f066cc3a3233a6a5`. Prior rechecks: 2026-09-21 at `120d789`; 2026-09-15 at `5bb13af`; 2026-09-11 at `d603c16` (PR #149); 2026-08-21 at `13b6563` / `de8eaf8` (PR #143); 2026-08-08 at `24321e8`.
+
+Dated sections below stay historical snapshots of the commit named in that section. The 2026-11-29 notes are the operator-facing status.
+
+## 2026-11-29 status (repo facts at `543970e`)
+
+- **[verified repo fact]** Paper discovery and polling read `data_client.py::leaderboard_rows` (`/v2/leaderboard`) and `wallet_rows` (`/v2/activity`). The `DataClient` class is not constructed on that path. Sentences in the 2026-09-11 and 2026-09-21 snapshots that say this tree still reads frozen `/v1/leaderboard` and legacy `/activity` describe those older commits.
+- **[verified repo fact]** `replay.py::build_heldout_report` scores a local fixture. It rejects a held-out `source_timestamp` at or before `training_end_timestamp`. It does not call the Data API. Wallet lookup accepts `wallet`, `proxyWallet`, or `address`. The module docstring still says "recorded v1" shape.
+- **[verified repo fact]** `tracker.py::_compute_trader_stats` consumes only the shares a sell or redemption closes (PR #175, `ca09179`). One inventory cycle is one ROI. `unpaired_sell_*`, `income_usdc`, and `worthless_expiry_uncertainty_usdc` / `open_shares` stay off that ROI. Open cost is not booked as a loss, so observed win rate can stay high.
+- **[verified repo fact]** A paper position closes once (PR #176, `543970e`). `copier.py::_exit_position_locked` checks `portfolio.py::is_position_open` before a simulated SELL. `close_position` commits the position update and tax-lot insert under `_write_lock`, or rolls both back.
+- **[verified repo fact]** `main.py::run_bot` still raises `ConfigError` when `config.mode == "live"`.
+- **[inference]** None of the above is a profitability result or a legal clearance.
 
 ## Verdict
 
@@ -11,7 +22,7 @@ Formerly `PROFITABILITY_ANALYSIS_JUNE_2026.md`.
 
 The current `origin/main` tree is a better paper research runtime than the August recheck: in addition to the September runtime-hygiene fixes, it now has a paper decision summary and a held-out replay evaluator. Those additions improve evidence collection and evaluator correctness. They do **not** prove the strategy is profitable, and they do **not** make the targeted international CLOB a legal or practical real-money venue for a US or Georgia-based operator.
 
-Live mode still fails closed before order-session creation while the client remains on unsupported CLOB V1. Official new-project Python is still unified `polymarket-client`. Data API v2 shipped 2026-09-04; this tree still reads frozen v1 `/v1/leaderboard` and legacy `/activity`.
+Live mode still fails closed before order-session creation while the client remains on unsupported CLOB V1. The 2026-08-21 section records unified `polymarket-client` as the official new-project Python client; that external page was not re-fetched on 2026-11-29. Paper discovery and polling read Data API v2, as stated in the 2026-11-29 status above. That read path does not authorize live mode.
 
 ## 2026-09-15 R1 First Slice
 
@@ -42,7 +53,7 @@ Live mode still fails closed before order-session creation while the client rema
 
 ## What Is Fixed In The Current Tree
 
-- Current Data API **v1** leaderboard path and schema are handled. v2 is documented upstream and unused here.
+- Paper runtime reads Data API v2 leaderboard and activity (`data_client.py::leaderboard_rows`, `wallet_rows`). The September 2026 note that v2 was unused described an older tree; see the 2026-11-29 status.
 - Market WebSocket connectivity, application-level `PING`, immediate subscription refresh, and the current nested `price_changes` event shape are handled.
 - Activity rows can use `usdcSize` for copied trade notional.
 - Paper fills use Polymarket's price-shaped taker fee curve: `fee_rate * price * (1 - price)`.
@@ -54,10 +65,11 @@ Live mode still fails closed before order-session creation while the client rema
 - `config.yaml` uses the canonical `paper_taker_fee_rate` key.
 - Partial exit fills retain and account for the open remainder.
 - BUY shares are sized against conservative all-in entry cost so slippage and fees cannot push a configured dollar budget above its ceiling.
-- Tracker activity is normalized chronologically before FIFO matching. `REWARD` and current blank-asset redemption rows are excluded from directional scoring; legacy token-attributed claims still use the documented $1 payout assumption.
+- Tracker activity is quantity-aware FIFO (PR #175): one ROI per inventory cycle; unpaired sells, income cash, and still-open cost stay off that ROI. Worthless expiries are still not booked as losses. Blank-asset redemptions stay excluded. A token-attributed redemption with no positive price still uses the $1 payout default in `tracker.py::_compute_trader_stats`.
 - Re-added wallets must seed a fresh cold-start baseline before emitting trades.
 - **2026-09-11 runtime hygiene (not expectancy proof):** timed-out monitor poll waiters are released (PR #145); internally created replacement Data/Gamma sessions are closed (PR #146); disabled log events are skipped and exception context is retained (PR #147); portfolio init failures close SQLite (PR #148); `run_bot` cancels and joins background loops before closing the database and API clients (PR #149).
-- **2026-09-15 paper evidence slices (not profitability proof):** paper BUY decisions expose joinable timing and skip fields plus a stdlib summary (`6db5fef`); the held-out evaluator enforces time separation and explicit unknown-fill accounting (`75d33e4`).
+- **2026-09-15 paper evidence slices (not profitability proof):** paper BUY decisions expose joinable timing and skip fields plus a stdlib summary (`6db5fef`); the held-out evaluator rejects an overlapping fixture timestamp and keeps unknown fills out of net expectancy (`75d33e4`). That separation is the fixture check, not a captured-market study.
+- **2026-11-29 accounting (not profitability proof):** PR #175 quantity-aware cycle ROI, and PR #176 single paper SELL plus atomic position/tax-lot commit. See the status section above.
 
 ## 2026-08-08 FINDINGS SUMMARY
 

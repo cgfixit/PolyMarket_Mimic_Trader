@@ -15,7 +15,7 @@ Start here:
 
 Behavioral baseline:
 
-- Preserve the safety rules in `CLAUDE.md`, especially range-relative TP/SL, exposure rollback, cold-start guards, and the order retry matrix (FOK entries are never retried; resting GTC/GTD orders retry once for the confirmed-unfilled remainder; exit orders retry up to 3 times — see `CLAUDE.md` "Money math").
+- Preserve the safety rules in `CLAUDE.md`, especially range-relative TP/SL, exposure rollback, cold-start guards, quantity-aware wallet scoring (one ROI per inventory cycle; unpaired sells, income, and open cost stay off that ROI), the single paper close plus atomic SQLite disposal, and the order retry matrix (FOK entries are never retried; resting GTC/GTD orders retry once for the confirmed-unfilled remainder; exit orders retry up to 3 times — see `CLAUDE.md` "Money math").
 - Use async-safe patterns. Avoid blocking calls, unbounded polling, or sync I/O in hot event-loop paths.
 - Do not alter trading math, position sizing, exchange assumptions, or live-trading behavior without explicit follow-up.
 - Prefer small diffs at the shared choke point instead of patching symptoms in multiple callers.

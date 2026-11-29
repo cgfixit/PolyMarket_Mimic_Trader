@@ -1,34 +1,26 @@
-# /deploy-check — Pre-Live Deployment Readiness Checklist
+# /deploy-check — Paper-mode sanity checklist
 
-Verify all requirements before switching from paper mode to live trading.
+This revision cannot trade live. `polymarket_copier/main.py::run_bot` raises `ConfigError` when `config.mode == "live"`, before it builds an order session (`tests/test_main.py::test_live_mode_refuses_unsupported_clob_v1`). A green local checklist does not establish funded readiness, venue eligibility, or copy-strategy expectancy.
 
-## What this does
+Do not create a wallet, set `POLY_PRIVATE_KEY`, or place an order to run these checks.
 
-1. **Environment** — Check `.env` exists and contains `POLY_PRIVATE_KEY`, `BANKROLL`
-2. **Config** — Validate `config.yaml` passes Pydantic validation; warn on any defaults that may be too aggressive for first live run
-3. **Test suite** — Run `pytest -x -q` and confirm all tests pass
-4. **Lint** — Run `ruff check . && ruff format --check .`
-5. **Type check** — Run `mypy polymarket_copier/ --ignore-missing-imports`
-6. **Paper mode baseline** — Remind user to review paper PnL before going live
-7. **Risk parameters review** — Print current values for all risk parameters with a green/yellow/red assessment:
-   - `max_trade_pct` ≤ 0.02 = green, ≤ 0.05 = yellow, >0.05 = red
-   - `daily_loss_limit_pct` ≤ 0.05 = green, etc.
-8. **Connectivity** — Optionally test API reachability (Data API, Gamma API, CLOB) with a single no-auth GET
+## What to run
 
-## Output
+From a clean checkout, after `pip install -r requirements.txt` and the CI ad-hoc tools (`pytest`, `ruff`, `mypy`):
 
-A pass/fail checklist:
-```
-✅ .env present with required keys
-✅ config.yaml validates
-✅ All 453 tests pass
-✅ Lint clean
-⚠️  max_trade_pct = 0.03 (consider 0.02 for first live run)
-✅ Risk parameters within safe range
-```
+1. `pytest -m "not integration"` — the CI test selection. CI runs it on Python 3.12 and 3.13 (`.github/workflows/ci.yml`). `requires-python` is still `>=3.10`; 3.10 and 3.11 are not in that matrix.
+2. `ruff check .` and `ruff format --check .`
+3. `mypy polymarket_copier --ignore-missing-imports --no-strict-optional`
+4. Optional paper start: `python -m polymarket_copier.main --mode paper --config config.yaml`. Paper fills are simulated. They are not live execution evidence.
 
-## Usage
+## How to read the result
 
-```
-/deploy-check
-```
+Order retries are not a blanket "never retry." The enforced matrix is in `CLAUDE.md` (Money math) and `INVARIANTS.md` section 3:
+
+- Entry FOK/FAK orders are never retried.
+- A resting GTC/GTD order may retry once, only for the confirmed-unfilled remainder, and only after cancel-confirm.
+- Exit orders may be attempted up to 3 times. The database row closes only after a confirmed non-zero fill.
+
+Wallet-population figures in `README.md` (the secondary 7.6% citation, and the SSRN #6617059 sample) are not this bot's measured copy expectancy. `scripts/paper_metrics_report.py` summarizes paper decisions. It does not prove a live edge.
+
+Source-wallet scoring books one ROI per inventory cycle and leaves unpaired sells, income, and open cost off that ROI (PR #175). A paper position closes once, and the position update plus tax lot commit together (PR #176). See `INVARIANTS.md`.

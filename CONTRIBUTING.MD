@@ -25,7 +25,7 @@ pip install -r requirements.txt
 pytest -v
 ```
 
-All tests (510 as of July 2026) must pass before submitting a PR. Tests run fully offline with mocked API responses; CI runs `pytest -m "not integration"` on Python 3.10, 3.11, and 3.12.
+Tests run fully offline with mocked API responses. CI (`.github/workflows/ci.yml`) runs `pytest -m "not integration"` on Python 3.12 and 3.13, plus `ruff check .`, `ruff format --check .`, and `mypy polymarket_copier --ignore-missing-imports --no-strict-optional`. `requires-python` is still `>=3.10`; 3.10 and 3.11 are not in that matrix. A frozen local test count is not a gate.
 
 ### 4. Run the linter
 
@@ -48,9 +48,10 @@ ruff format --check .   # CI enforces formatting too — a bare `ruff check` alo
 
 4. **Verify locally:**
    ```bash
-   pytest -v              # All tests pass
-   ruff check .           # No lint errors
-   ruff format --check .  # Formatting matches (CI gate)
+   pytest -m "not integration"   # CI test selection
+   ruff check .                   # No lint errors
+   ruff format --check .          # Formatting matches (CI gate)
+   mypy polymarket_copier --ignore-missing-imports --no-strict-optional
    ```
 
 5. **Commit with a clear message** describing *why*, not just *what*:
@@ -70,8 +71,8 @@ ruff format --check .   # CI enforces formatting too — a bare `ruff check` alo
 - **Never place a live order without calling `RiskManager.build_position()` first.** It enforces the exposure cap. Bypassing it will breach market concentration limits.
 - **Never use flat-percentage TP/SL.** The `_compute_thresholds()` method in `risk_manager.py` is the only acceptable way to compute take-profit and stop-loss prices.
 - **Never enter a market resolving within 24 hours.** Liquidity collapses near resolution.
-- **Never retry failed order placements.** Log and skip. Retrying on a stale market can create double positions.
-- **Paper mode must be the default.** Live mode requires explicit `--mode live`.
+- **Follow the order retry matrix.** Entry FOK/FAK orders are never retried. A resting GTC/GTD order may retry once, only for the confirmed-unfilled remainder. Exit orders may be attempted up to 3 times, and the database row closes only after a confirmed non-zero fill. The source of truth is `CLAUDE.md` (Money math) and `INVARIANTS.md` section 3. Do not add a retry around a failed entry.
+- **Paper mode is the only supported runtime.** `main.py::run_bot` raises `ConfigError` when `mode == "live"`, before it creates an order session. Do not weaken that check. `INVARIANTS.md` records the separate credential re-check that still runs on a `--mode live` override before the hard disable.
 
 ### Style
 
@@ -107,11 +108,11 @@ tests/             # Pytest test suite
 
 High-impact contributions:
 
-- **Bug fixes** with regression tests (see the "Remaining Known Issues" section in recent PRs)
-- **Tracker accuracy** — improving the `_build_trader_stats` field-name mapping against the live Polymarket Data API
-- **Rate limiting** — consolidating `TrackerClient`'s fetch logic to use `DataClient` (and its `AsyncLimiter`)
-- **UTC correctness** — `_midnight_utc()` in `risk_manager.py` has a known `time.mktime`/`gmtime` mismatch
-- **Additional risk controls** — e.g. correlation-aware position sizing across related markets
+- **Bug fixes** with regression tests
+- **Leave scoring and closes alone unless asked.** Wallet ROI is quantity-aware FIFO in `tracker.py::_compute_trader_stats` (PR #175). `_build_trader_stats` only fetches activity and calls that function. A paper close is one simulated SELL plus one SQLite transaction in `portfolio.py::close_position` (PR #176). Changes to ROI, score weights, or close semantics are Tier 2 in `CLAUDE.md`.
+- **Do not route runtime reads through the `DataClient` class.** Discovery and polling already use `data_client.py::leaderboard_rows` and `wallet_rows`. The class is retained for tests; deleting it is ask-first.
+- **Daily-loss reset is already UTC.** `risk_manager.py::_midnight_utc` uses a timezone-aware UTC midnight. Do not reintroduce `time.mktime` local math.
+- **Additional risk controls** — e.g. correlation-aware position sizing across related markets, only with an explicit maintainer request. The current backlog is `next_steps.md`.
 
 ## Code of Conduct
 

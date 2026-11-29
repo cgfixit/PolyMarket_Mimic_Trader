@@ -37,6 +37,7 @@ Unless stated otherwise, "test" means `tests/test_invariants.py::<name>`.
 | Trader score is a weighted **sum** `(4.0·sharpe + 3.5·consistency + 2.5·recency)/10` — not a product | `tracker.py::TraderScorer.score` (H14) | `test_score_is_a_weighted_sum_not_a_product` |
 | Sharpe proxy is capped at `sharpe_cap` and shrunk for samples < `sharpe_shrink_min_trades` | `tracker.py::TraderScorer._capped_sharpe` | `test_sharpe_is_capped_at_the_configured_cap`, `test_small_samples_shrink_sharpe_toward_zero` |
 | Expectancy is the hard eligibility gate; low win rate alone never disqualifies | `tracker.py::TraderScorer._is_eligible` (H16) | `test_expectancy_gates_eligibility_but_low_win_rate_does_not` |
+| Source-wallet ROI is one fraction per inventory cycle. A sell or redeem consumes only `min(sold, lot.shares)`. Unpaired sells, income cash, and still-open cost stay off that ROI; open cost is not booked as a realized loss (PR #175, `ca09179`) | `tracker.py::_compute_trader_stats` | `tests/test_tracker_fifo_quantity.py` (`test_partial_sale_keeps_the_unsold_quantity_open`, `test_sell_then_redeem_of_the_remainder_is_one_cycle`, `test_unpaired_sell_income_and_open_inventory_do_not_enter_roi`) |
 | Paper taker fee is price-shaped: `rate · p · (1 − p)`, zero at both extremes | `clob_client.py::taker_fee_per_share` | `test_taker_fee_is_price_shaped_and_vanishes_at_the_extremes` |
 | Simulated fill prices never leave [0, 1] | `clob_client.py::gross_buy_fill_price` / `net_sell_fill_price` | `test_fill_prices_never_leave_the_token_range` |
 | Slippage size-scaling is identity at/below the threshold and bounded by `slippage_size_max_mult` above it (M11) | `clob_client.py::_size_multiplier` | `test_size_multiplier_is_identity_below_threshold_and_bounded_above` |
@@ -93,8 +94,10 @@ Unless stated otherwise, "test" means `tests/test_invariants.py::<name>`.
 
 | Invariant | Enforced at | Proven by |
 |---|---|---|
-| `close_position()` is single-winner: `AND status='open'` + rowcount; the loser gets `None` and must skip `record_exit`/metrics | `portfolio.py::close_position` (C4) | `test_second_close_returns_none_and_records_a_single_tax_lot`; also `tests/test_portfolio.py` |
-| Exactly one tax lot per close | same | `test_second_close_returns_none_and_records_a_single_tax_lot` |
+| `close_position()` is single-winner: `AND status='open'` + rowcount; the loser gets `None` and must skip `record_exit`/metrics. A zero-row update rolls back | `portfolio.py::close_position` (C4) | `test_second_close_returns_none_and_records_a_single_tax_lot`; also `tests/test_portfolio.py` |
+| The position update and tax-lot insert commit or roll back together. `_write_lock` is held from the row read through `commit()`, so another writer on the connection cannot publish a closed row with zero disposals (PR #176, `543970e`) | `portfolio.py::close_position` | `tests/test_paper_close_atomicity.py` (`test_peer_writer_cannot_publish_a_closed_row_without_a_disposal`, `test_failed_disposal_insert_rolls_back_before_a_peer_can_commit`) |
+| A paper exit checks `is_position_open` inside the exit lock before a simulated SELL. `get_position` still returns closed rows. A later exit of a row that is still open sells the current DB share count | `copier.py::_exit_position_locked` | `tests/test_paper_close_atomicity.py` (`test_overlapping_sweep_and_tick_place_one_paper_sell`, `test_stale_position_after_full_close_does_not_sell_again`, `test_partial_fill_sells_only_the_remaining_shares`) |
+| Exactly one tax lot per close | `portfolio.py::close_position` | `test_second_close_returns_none_and_records_a_single_tax_lot` |
 | Conservative unrealized PnL is never positive | `portfolio.py::get_open_unrealized_pnl_conservative` | `test_conservative_unrealized_pnl_is_never_positive` |
 | Tests use real on-disk SQLite under `tmp_path`, never `:memory:` | test convention | preflight grep |
 
@@ -139,8 +142,11 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
   filters Kelly priors but does not gate flat-size copies.
 - **DD-10** Live fill reconciliation degrades to "assume full fill at quoted price" when the
   venue response lacks fill fields.
-- **DD-11** close-plus-tax-lot atomicity holds only by convention (shared connection,
-  interleavable commits).
+- ~~**DD-11**~~ **FIXED** (commit `543970e`, PR #176) — `close_position` holds
+  `_write_lock` from the row read through the position update, tax-lot insert, and
+  `commit()`, and rolls back on a failed insert or a zero-row update. Paper exits
+  call `is_position_open` before a simulated SELL. Pinned by
+  `tests/test_paper_close_atomicity.py`.
 - ~~**DD-12**~~ **FIXED** (commit `d516586`) — `set_wallets()` clears priming for removed
   wallets, so a re-add seeds a fresh baseline. Pinned by
   `test_set_wallets_readded_wallet_is_unprimed`.

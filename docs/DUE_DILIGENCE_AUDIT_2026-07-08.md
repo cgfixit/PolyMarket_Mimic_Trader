@@ -36,6 +36,16 @@ DD-03 through DD-05, DD-09 through DD-11, and DD-14 remain open at this snapshot
 DD-09 is narrower than the original finding: `_demoted_traders` now filters Kelly priors,
 but tracker rebalance still re-adds the wallet to `TradeMonitor`, so flat-size copies can resume.
 
+## Current status recheck (2026-11-29)
+
+Pinned to `origin/main` `543970e886c54065ce204443f066cc3a3233a6a5`. The 2026-07-08 findings and the 2026-07-20 table above stay historical snapshots. This pass rechecked only DD-11.
+
+| Finding | Current status | Repo evidence |
+|---|---|---|
+| DD-11 | Fixed (`543970e`, PR #176) | `portfolio.py::close_position` holds `_write_lock` through commit or rollback; `copier.py::_exit_position_locked` checks `is_position_open` before a paper SELL; `tests/test_paper_close_atomicity.py` |
+
+DD-03, DD-04, DD-05, DD-09, DD-10, and DD-14 were not re-audited in this pass. PR #175 (`ca09179`) changed source-wallet FIFO matching; that scoring change is not one of the DD items above.
+
 ---
 
 ## S1 — Safety-property divergences
