@@ -851,6 +851,13 @@ class CopyTrader:
 
     async def _exit_position_locked(self, pos, price: float, reason: ExitReason) -> None:
         """Place a SELL order with retry/backoff and close the DB record only after a confirmed fill."""
+        # The exit lock does not cover a sweep that is still awaiting its quote.
+        # When that quote returns, the tick path may already have closed the row.
+        # get_position remains the historical lookup (closed rows included);
+        # a paper SELL has to see a currently open row or the same shares sell twice.
+        if self.config.mode == "paper" and not await self.portfolio.is_position_open(pos.position_id):
+            logger.info("Paper exit skipped for %s — position is not open", pos.position_id)
+            return
         db_pos = await self.portfolio.get_position(pos.position_id)
         if db_pos is not None and db_pos.size_shares != pos.size_shares:
             logger.warning(
