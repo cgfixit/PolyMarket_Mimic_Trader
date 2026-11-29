@@ -39,22 +39,28 @@ def is_trade_activity(raw: dict) -> bool:
 
 def activity_id(raw: dict) -> str:
     """Return the stable activity id from current or legacy fields."""
+    if raw.get("transaction_hash") and not raw.get("id"):
+        # One transaction can contain trades in several tokens or at several prices.
+        return ":".join(
+            str(raw.get(key, ""))
+            for key in ("transaction_hash", "token_id", "side", "price", "size", "usdc_size", "timestamp")
+        )
     return str(raw.get("id") or raw.get("transactionHash", ""))
 
 
 def activity_market_id(raw: dict) -> str:
     """Return the market/condition id from current or legacy fields."""
-    return str(raw.get("market", raw.get("conditionId", "")))
+    return str(raw.get("condition_id") or raw.get("market", raw.get("conditionId", "")))
 
 
 def activity_token_id(raw: dict) -> str:
     """Return the token/asset id from current or legacy fields."""
-    return str(raw.get("asset", raw.get("tokenId", "")))
+    return str(raw.get("token_id") or raw.get("asset", raw.get("tokenId", "")))
 
 
 def activity_notional_usdc(raw: dict) -> float:
     """Return activity notional in USDC, preferring usdcSize over derived size * price."""
-    usdc_size = _float_or_none(raw.get("usdcSize"))
+    usdc_size = _float_or_none(raw.get("usdc_size", raw.get("usdcSize")))
     if usdc_size is not None:
         return usdc_size
 

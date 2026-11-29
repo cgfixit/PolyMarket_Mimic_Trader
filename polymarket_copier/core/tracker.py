@@ -42,10 +42,11 @@ import math
 import statistics
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import aiohttp
 
+from polymarket_copier.api.data_client import DataAPIError, leaderboard_rows, wallet_rows
 from polymarket_copier.utils.addresses import normalize_address
 from polymarket_copier.utils.activity import (
     activity_id,
@@ -66,7 +67,9 @@ POLYMARKET_DATA_API = "https://data-api.polymarket.com"
 
 def _leaderboard_address(entry: dict) -> str:
     """Return the wallet field from old and current leaderboard schemas."""
-    return normalize_address(entry.get("proxyWallet") or entry.get("name", "") or entry.get("address", ""))
+    return normalize_address(
+        entry.get("user_id") or entry.get("proxyWallet") or entry.get("name", "") or entry.get("address", "")
+    )
 
 
 def _leaderboard_time_period(window: str) -> str:
@@ -372,7 +375,7 @@ class TrackerClient:
         all_window, recent_window = await self._fetch_dual_leaderboards(session)
 
         if not all_window or not recent_window:
-            logger.warning("Could not fetch both leaderboard windows.")
+            logger.warning("At least one leaderboard window has no qualifying rows.")
             return []
 
         # Build set of traders in both windows (H15: dual-window consistency filter)
@@ -406,6 +409,8 @@ class TrackerClient:
             elif isinstance(result, TraderStats):
                 all_stats.append(result)
 
+        if all_stats_raw and all(isinstance(result, Exception) for result in all_stats_raw):
+            raise DataAPIError("All candidate activity reads failed")
         self.top_traders = self._scorer.score_many(all_stats)
         self._last_refresh = time.time()
 
@@ -474,32 +479,18 @@ class TrackerClient:
 
     async def _fetch_leaderboard_window(self, session: aiohttp.ClientSession, window: str) -> List[dict]:
         """Fetch leaderboard for a specific time window (e.g., 'all', '30d')."""
-        url = f"{self._data_api}/v1/leaderboard"
-        params: Dict[str, Any] = {
-            "category": "OVERALL",
-            "timePeriod": _leaderboard_time_period(window),
-            "orderBy": "PNL",
-            "limit": self.cfg.leaderboard_limit,
-            "offset": 0,
-        }
-
-        try:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    logger.warning(
-                        "Leaderboard fetch (window=%s) returned HTTP %d %s",
-                        window,
-                        resp.status,
-                        resp.reason,
-                    )
-                    return []
-                data = await resp.json()
-                rows = data if isinstance(data, list) else data.get("leaderboard", data.get("data", []))
-                # Pre-filter by minimum PnL before paying for per-trader API calls
-                return [entry for entry in rows if float(entry.get("pnl", 0) or 0) >= self.cfg.min_total_pnl]
-        except Exception as exc:
-            logger.warning("Leaderboard fetch (window=%s) failed: %s", window, exc)
-            return []
+        rows = await leaderboard_rows(
+            session, self._data_api, _leaderboard_time_period(window), self.cfg.leaderboard_limit
+        )
+        eligible = []
+        for row in rows:
+            try:
+                pnl = float(row["pnl"])
+            except (KeyError, ValueError, TypeError, OverflowError):
+                continue
+            if math.isfinite(pnl) and pnl >= self.cfg.min_total_pnl and _leaderboard_address(row):
+                eligible.append(row)
+        return eligible
 
     async def _build_trader_stats(
         self,
@@ -515,7 +506,9 @@ class TrackerClient:
         avoiding redundant /activity API calls on the rebalance cycle.
         """
         address = _leaderboard_address(leaderboard_entry)
-        pseudonym = leaderboard_entry.get("userName", leaderboard_entry.get("pseudonym", ""))
+        pseudonym = leaderboard_entry.get(
+            "user_name", leaderboard_entry.get("userName", leaderboard_entry.get("pseudonym", ""))
+        )
         total_pnl = float(leaderboard_entry.get("pnl", 0))
 
         if not address:
@@ -553,42 +546,7 @@ class TrackerClient:
         session: aiohttp.ClientSession,
         address: str,
     ) -> List[dict]:
-        """
-        Fetch recent trade and token-attributable realization activity for a wallet.
-        API: GET /activity?user={address}&limit=N&type=TRADE,REDEEM
-        """
-        url = f"{self._data_api}/activity"
-        params: Dict[str, Any] = {
-            "user": address,
-            "limit": self.cfg.activity_fetch_limit,
-            # REWARD is non-directional income, not a position realization.
-            "type": "TRADE,REDEEM",
-            "sortBy": "TIMESTAMP",
-            "sortDirection": "DESC",
-        }
-
-        try:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    logger.warning(
-                        "Activity fetch for %s returned HTTP %d %s",
-                        address[:10],
-                        resp.status,
-                        resp.reason,
-                    )
-                    return []
-                data = await resp.json()
-                if isinstance(data, list):
-                    return data
-                if isinstance(data, dict):
-                    return data.get("activity", data.get("data", []))
-                return []
-        except Exception as exc:
-            logger.warning("Activity fetch failed for %s: %s", address[:10], exc)
-            return []
-
-
-# ─── Stats Computation ────────────────────────────────────────────────────────
+        return await wallet_rows(session, self._data_api, address, self.cfg.activity_fetch_limit, "TRADE,REDEEM")
 
 
 def _compute_trader_stats(

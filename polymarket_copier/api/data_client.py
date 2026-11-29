@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from typing import Any, Optional
 
 import aiohttp
@@ -17,6 +18,51 @@ DATA_API_BASE = "https://data-api.polymarket.com"
 # polls instead of re-handshaking TLS on every request.
 _CONN_LIMIT = 20
 _KEEPALIVE_TIMEOUT = 30
+
+
+class DataAPIError(RuntimeError):
+    """The venue did not supply a usable page."""
+
+
+async def _read_rows(session, base_url, path, params, limit, limiter=None) -> list[dict]:
+    params = {**params, "limit": min(limit, 1000)}
+    rows: list[dict] = []
+    cursors: set[str] = set()
+    remaining = limit
+    while remaining > 0:
+        async with limiter if limiter is not None else nullcontext():
+            async with session.get(base_url + path, params=dict(params)) as response:
+                if response.status != 200:
+                    raise DataAPIError(f"{path} returned HTTP {response.status}")
+                page = await response.json()
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            raise DataAPIError(f"Invalid {path} data envelope")
+        batch = page["data"][:remaining]
+        remaining -= len(batch)
+        rows.extend(row for row in batch if isinstance(row, dict))
+        paging = page.get("pagination")
+        if not isinstance(paging, dict) or "next_cursor" not in paging:
+            raise DataAPIError(f"Invalid {path} pagination")
+        cursor = paging["next_cursor"]
+        if cursor is None or remaining == 0:
+            break
+        if not isinstance(cursor, str) or not cursor or cursor in cursors or not batch:
+            raise DataAPIError(f"Invalid {path} continuation")
+        cursors.add(cursor)
+        params["cursor"] = cursor
+    return rows
+
+
+async def leaderboard_rows(session, base_url, window, limit, limiter=None) -> list[dict]:
+    params = {"time_period": window.lower(), "category": "overall", "sort_by": "PNL"}
+    return await _read_rows(session, base_url, "/v2/leaderboard", params, limit, limiter)
+
+
+async def wallet_rows(session, base_url, wallet, limit, activity_types, limiter=None) -> list[dict]:
+    params = {"user": wallet, "type": activity_types, "sort_direction": "DESC"}
+    rows = await _read_rows(session, base_url, "/v2/activity", params, limit, limiter)
+    # An account query can include linked wallets; the caller tracks one wallet.
+    return [row for row in rows if str(row.get("proxy_wallet", "")).lower() == wallet.lower()]
 
 
 class DataClient:
@@ -51,27 +97,8 @@ class DataClient:
         if self._session and not self._external_session:
             await self._session.close()
 
-    async def _get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
-        async with self._limiter:
-            session = await self._get_session()
-            url = f"{self.base_url}{path}"
-            logger.debug("GET %s params=%s", url, params)
-            async with session.get(url, params=params) as resp:
-                resp.raise_for_status()
-                return await resp.json()
-
     async def get_leaderboard(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Fetch top traders from the leaderboard, ranked by all-time PnL."""
-        params = {"category": "OVERALL", "timePeriod": "ALL", "orderBy": "PNL", "limit": limit, "offset": 0}
-        data = await self._get("/v1/leaderboard", params=params)
-        if isinstance(data, list):
-            return data
-        return data.get("leaderboard", data.get("data", []))
+        return await leaderboard_rows(await self._get_session(), self.base_url, "all", limit, self._limiter)
 
     async def get_wallet_activity(self, address: str, limit: int = 100) -> list[dict[str, Any]]:
-        """Fetch on-chain trade activity for a specific wallet address."""
-        params: dict[str, Any] = {"user": address, "limit": limit, "type": "TRADE"}
-        data = await self._get("/activity", params=params)
-        if isinstance(data, list):
-            return data
-        return data.get("activity", data.get("data", []))
+        return await wallet_rows(await self._get_session(), self.base_url, address, limit, "TRADE", self._limiter)

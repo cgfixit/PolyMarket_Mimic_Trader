@@ -33,7 +33,7 @@ from polymarket_copier.core.monitor import TradeMonitor, _WS_RECONNECT_DELAY
 from polymarket_copier.core.portfolio import PortfolioManager
 from polymarket_copier.core.risk_manager import RiskConfig, RiskManager
 from polymarket_copier.models.types import Market
-from tests.conftest import FakeSession
+from tests.conftest import ActivitySession
 
 
 # ─── Fake aiohttp session for the monitor's REST poll path ────────────────────
@@ -115,7 +115,7 @@ class TestMonitorToCopier:
         """Regression guard for the un-awaited-callback bug: a BUY detected by the
         monitor's poll path must actually flow through to an opened position."""
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
 
         # Drive the real monitor dispatch (awaits on_trade internally).
         await monitor._poll_wallet(session, "0xwhale")
@@ -128,7 +128,7 @@ class TestMonitorToCopier:
     async def test_duplicate_poll_does_not_double_open(self, wired):
         """A second poll of the same activity must not re-open (dedup by trade id)."""
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
 
         await monitor._poll_wallet(session, "0xwhale")
         await monitor._poll_wallet(session, "0xwhale")
@@ -140,7 +140,7 @@ class TestMonitorToCopier:
         """After opening via the monitor, a WS price tick at TP must exit the
         position through the real _handle_ws_message -> on_price path."""
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
         assert await copier.portfolio.position_count() == 1
 
@@ -155,7 +155,7 @@ class TestMonitorToCopier:
     @pytest.mark.asyncio
     async def test_ws_tick_below_tp_holds(self, wired):
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         raw = json.dumps([{"event_type": "price_change", "asset_id": "tok-a", "price": "0.55"}])
@@ -168,7 +168,7 @@ class TestMonitorToCopier:
         """Regression guard for the dead trailing-stop bug: a new high seen on the
         WS feed must be persisted to the DB so the trailing stop can tighten."""
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         # 0.68 is a new high but below TP (0.70) — should persist peak, not exit.
@@ -403,7 +403,7 @@ class TestSimultaneousMultiMarketExits:
         This test drives both guards under real concurrency.
         """
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
         assert await copier.portfolio.position_count() == 1
 
@@ -422,7 +422,7 @@ class TestSimultaneousMultiMarketExits:
     async def test_concurrent_exits_leave_no_orphaned_exposure(self, wired):
         """After a concurrent double-tick exit, exposure must be 0 (no phantom allocation)."""
         monitor, copier = wired
-        session = FakeSession(BUY_ACTIVITY)
+        session = ActivitySession(BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         tp_tick = json.dumps([{"event_type": "price_change", "asset_id": "tok-a", "price": "0.80"}])
@@ -432,3 +432,62 @@ class TestSimultaneousMultiMarketExits:
         )
 
         assert copier.risk.total_exposure() == pytest.approx(0.0, abs=1e-9)
+
+
+async def test_v2_discovery_and_successive_wallet_polls():
+    from polymarket_copier.core.tracker import TrackerClient, TrackerConfig
+    from tests.conftest import FakeResp
+
+    wallet = "0x" + "a" * 40
+    condition = "0x" + "1" * 64
+    now = int(time.time())
+    buy = dict(
+        proxy_wallet=wallet,
+        condition_id=condition,
+        token_id="123",
+        transaction_hash="0x1",
+        type="TRADE",
+        side="BUY",
+        price=0.5,
+        size=100,
+        usdc_size=50,
+        timestamp=now - 10,
+    )
+    sell = dict(buy, transaction_hash="0x2", side="SELL", price=0.6, usdc_size=60, timestamp=now - 5)
+    fresh = dict(buy, transaction_hash="0x3", timestamp=now)
+    board = {"data": [{"user_id": wallet, "user_name": "Trader", "pnl": 60000}], "pagination": {"next_cursor": None}}
+
+    def page(rows, cursor=None):
+        return FakeResp({"data": rows, "pagination": {"next_cursor": cursor}})
+
+    session = MagicMock(closed=False)
+    session.get.side_effect = [
+        FakeResp(board),
+        FakeResp(board),
+        page([sell, buy]),  # discovery
+        FakeResp({}, status=503),
+        page([sell, buy]),  # a failure cannot prime the wallet
+        page([dict(fresh, proxy_wallet="linked"), fresh], "older"),
+        page([sell, buy]),
+        page([fresh, sell, buy]),
+    ]
+    tracker = TrackerClient(config=TrackerConfig(min_trade_count=1), session=session)
+    ranked = await tracker.refresh()
+    assert [trader.stats.address for trader in ranked] == [wallet]
+    assert [call.kwargs["params"]["time_period"] for call in session.get.call_args_list[:2]] == ["all", "month"]
+    on_trade = AsyncMock()
+    monitor = TradeMonitor(tracked_wallets=tracker.top_wallet_addresses(), on_trade=on_trade)
+    for _ in range(2):
+        await monitor._poll_wallet(session, wallet)
+    on_trade.assert_not_awaited()
+    for _ in range(2):
+        await monitor._poll_wallet(session, wallet)
+    on_trade.assert_awaited_once()
+    event = on_trade.await_args.args[0]
+    assert (event.wallet_address, event.market_id, event.token_id) == (wallet, condition, "123")
+    assert (event.trade_type.value.upper(), event.size_usdc, event.timestamp, event.transaction_hash) == (
+        "BUY",
+        50,
+        now,
+        "0x3",
+    )

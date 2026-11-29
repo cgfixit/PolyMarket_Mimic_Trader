@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from polymarket_copier.api.data_client import DataAPIError
+
 from polymarket_copier.core.tracker import (
     ScoredTrader,
     TraderScorer,
@@ -642,30 +644,32 @@ class TestTrackerActivityFetch:
     async def test_fetch_activity_includes_realizations_and_sort(self):
         """Resolution rows must reach the scorer with their matching BUYs."""
         client = TrackerClient(config=TrackerConfig(activity_fetch_limit=25), data_api="https://data.example")
-        session = _FakeActivitySession([{"id": "t1"}])
+        session = _FakeActivitySession(
+            {"data": [{"id": "t1", "proxy_wallet": "0xabc"}], "pagination": {"next_cursor": None}}
+        )
 
         result = await client._fetch_activity(session, "0xabc")
 
-        assert result == [{"id": "t1"}]
+        assert result == [{"id": "t1", "proxy_wallet": "0xabc"}]
         assert session.requests == [
             (
-                "https://data.example/activity",
+                "https://data.example/v2/activity",
                 {
                     "user": "0xabc",
                     "limit": 25,
                     "type": "TRADE,REDEEM",
-                    "sortBy": "TIMESTAMP",
-                    "sortDirection": "DESC",
+                    "sort_direction": "DESC",
                 },
             )
         ]
 
     @pytest.mark.asyncio
-    async def test_fetch_activity_accepts_wrapped_responses(self):
+    async def test_fetch_activity_rejects_legacy_envelope(self):
         client = TrackerClient(data_api="https://data.example")
         session = _FakeActivitySession({"activity": [{"id": "t1"}]})
 
-        assert await client._fetch_activity(session, "0xabc") == [{"id": "t1"}]
+        with pytest.raises(DataAPIError, match="envelope"):
+            await client._fetch_activity(session, "0xabc")
 
 
 class TestStatsCache:

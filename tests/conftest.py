@@ -99,3 +99,19 @@ class FakeSession:
         if self._get_exc:
             raise self._get_exc
         return FakeResp(self._data, status=self._status, reason=self._reason, enter_exc=self._enter_exc)
+
+
+def activity_page(rows, wallet):
+    """Put synthetic trade rows on the wire as one wallet's v2 activity page."""
+    return {
+        "data": [{"proxy_wallet": wallet, **r} if isinstance(r, dict) else r for r in rows],
+        "pagination": {"next_cursor": None},
+    }
+
+
+class ActivitySession(FakeSession):
+    def get(self, url, params=None):
+        response = super().get(url, params)
+        if isinstance(response._data, list):
+            response._data = activity_page(response._data, params["user"])
+        return response

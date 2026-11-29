@@ -30,9 +30,9 @@ if the code moved); each row = endpoint → where it's parsed → fields the cod
 
 | # | Endpoint | Consumer | Fields the code depends on |
 |---|----------|----------|---------------------------|
-| 1 | `GET data-api.polymarket.com/v1/leaderboard` | `core/tracker.py` (leaderboard fetch) | wallet/address + window/ranking params it sends |
-| 2 | `GET data-api.polymarket.com/activity?user=<wallet>` | `core/monitor.py::_poll_wallet` and `core/tracker.py` (trader history), via `utils/activity.py` accessors | the accessor keys in `utils/activity.py` (trade id, type, side, price, size, usdcSize, market/conditionId, asset/token, timestamp) |
-| 3 | `GET gamma-api.polymarket.com/markets` / `markets/<condition_id>` | `api/gamma_client.py::get_market` → `_parse_market` | the keys `_parse_market` reads (tokens, active/closed/archived/restricted flags, accepting_orders, enable_order_book, volume, end date, fee fields) |
+| 1 | `GET data-api.polymarket.com/v2/leaderboard` | `core/tracker.py` (leaderboard fetch) | `user_id`, `user_name`, `pnl`, and `pagination.next_cursor` |
+| 2 | `GET data-api.polymarket.com/v2/activity?user=<wallet>` | `core/monitor.py::_poll_wallet` and `core/tracker.py` (trader history), via `utils/activity.py` accessors | `proxy_wallet`, `transaction_hash`, `condition_id`, `token_id`, type, side, price, size, `usdc_size`, timestamp, and cursor |
+| 3 | Gamma market list and condition lookup (see `probe.sh`) | `api/gamma_client.py::get_market` → `_parse_market` | the keys `_parse_market` reads (tokens, active/closed/archived/restricted flags, accepting_orders, enable_order_book, volume, end date, fee fields) |
 | 4 | `GET clob.polymarket.com/midpoint?token_id=<id>` | `api/gamma_client.py::get_market_price` | `mid` value, [0,1] validity |
 | 5 | `GET clob.polymarket.com/clob-markets/<condition_id>` | `api/gamma_client.py::get_market_fee_rate` | fee-rate field + basis-points normalization (÷10,000 when >1.0) |
 | 6 | `wss://ws-subscriptions-clob.polymarket.com/ws/market` | `core/monitor.py` (`_handle_ws_message`, heartbeat, subscribe payload) | message envelope (list of events), `event_type`, `price_change` fields, PING/heartbeat contract |

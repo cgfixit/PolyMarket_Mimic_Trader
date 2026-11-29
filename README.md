@@ -267,8 +267,8 @@ Polymarket Data API                    Polymarket CLOB WebSocket
 ### Startup Sequence
 
 1. Load config + logger → init `RiskManager`, `PortfolioManager`, shared `aiohttp.ClientSession`
-2. Rehydrate market/trader exposure from DB open positions (single DB fetch, passed to both rehydration steps)
-3. Fetch top traders via `TrackerClient.refresh()` (dual-window leaderboard, activity cache)
+2. Load open positions from SQLite, then discover wallets on both v2 leaderboard windows and score their activity.
+3. Restore exposure and subscribe to the open outcome tokens. If discovery fails or finds no eligible traders, existing positions still start exit supervision. With an empty portfolio, a discovery failure raises an error and a valid empty selection ends the run.
 4. Launch concurrent tasks: `monitor.run()`, `rebalance_loop()`, `exit_check_loop()`, `metrics_loop()`, `heartbeat_watchdog()`, `shutdown_watcher()`
 5. SIGINT/SIGTERM → set `shutdown_event` → cancel tasks → print portfolio summary → exit
 
@@ -276,7 +276,7 @@ Polymarket Data API                    Polymarket CLOB WebSocket
 
 | API | Base URL | Auth | Purpose |
 |-----|----------|------|---------|
-| Data API | `data-api.polymarket.com` | None | Leaderboard, wallet activity |
+| Data API | `data-api.polymarket.com` | None | v2 leaderboard and wallet activity, using cursor-paginated public reads |
 | Gamma API | `gamma-api.polymarket.com` | None | Market discovery, resolve times |
 | CLOB API | `clob.polymarket.com` | L1/L2 | Order placement, midpoint prices |
 | CLOB WebSocket | `ws-subscriptions-clob.polymarket.com` | None | Real-time price feeds |

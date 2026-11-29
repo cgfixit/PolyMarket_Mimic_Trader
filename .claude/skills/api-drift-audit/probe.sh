@@ -43,15 +43,13 @@ echo "== api-drift probe → $OUT =="
 date -u +"probe started %Y-%m-%dT%H:%M:%SZ"
 
 # 1. Leaderboard (tracker.py) — also the source of a live wallet for the activity probe.
-probe "leaderboard" "$DATA_API/v1/leaderboard?category=OVERALL&timePeriod=MONTH&orderBy=PNL&limit=5&offset=0"
+probe "leaderboard" "$DATA_API/v2/leaderboard?category=overall&time_period=month&sort_by=PNL&limit=5"
 
-WALLET="$(first_json_value "$OUT/leaderboard.json" proxyWallet)"
-[ -z "$WALLET" ] && WALLET="$(first_json_value "$OUT/leaderboard.json" wallet)"
-[ -z "$WALLET" ] && WALLET="$(first_json_value "$OUT/leaderboard.json" address)"
+WALLET="$(first_json_value "$OUT/leaderboard.json" user_id)"
 
 # 2. Wallet activity (monitor.py / tracker.py / utils/activity.py).
 if [ -n "$WALLET" ]; then
-  probe "activity" "$DATA_API/activity?user=$WALLET&limit=10&type=TRADE&sortBy=TIMESTAMP&sortDirection=DESC"
+  probe "activity" "$DATA_API/v2/activity?user=$WALLET&limit=10&type=TRADE&sort_direction=DESC"
 else
   echo "PROBE|activity|SKIPPED|no wallet extractable from leaderboard response — inspect $OUT/leaderboard.json"
   FAIL=1
