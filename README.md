@@ -183,7 +183,7 @@ The bot enforces multiple layers of protection:
 9. **Portfolio drawdown stop** — halts new entries when equity falls 8% below its peak (persists across the daily reset); trader demotion is a separate Wilson win-rate bound check
 10. **Cooldown** — pauses new entries after 3 consecutive losing trades
 11. **Staleness gate** — skips trades older than 12s at detection
-12. **Fail-closed gating** — skips a copy when market metadata or price can't be verified
+12. **Fail-closed gating** — resolves the activity condition ID with Gamma’s `/markets?condition_ids=…` filter. Missing or ambiguous metadata, unverified outcome tokens, or an unavailable price skip the copy
 13. **Cold-start guard** — first poll per wallet seeds a baseline; no copies from the backlog
 14. **Source exit mirroring** — exits when the tracked trader exits (aligns holding period)
 15. **Rate-limited poll path** — `AsyncLimiter` gates REST polls to prevent 429s
