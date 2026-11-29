@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -76,6 +77,10 @@ class PortfolioManager:
     def __init__(self, db_path: str = "data/positions.db"):
         self._db_path = db_path
         self._db: Optional[aiosqlite.Connection] = None
+        # Writers share this connection. A commit from any of them ends the
+        # current transaction, so the close path holds the lock until its
+        # position update and tax-lot insert are both committed or rolled back.
+        self._write_lock = asyncio.Lock()
 
     async def init(self) -> None:
         """Open the SQLite connection, enable WAL mode, and create the schema if absent."""
@@ -131,27 +136,28 @@ class PortfolioManager:
     async def open_position(self, pos: Position, mode: str = "paper") -> None:
         """Insert a new open position row into the positions table and commit."""
         db = self._require_db()
-        await db.execute(
-            """INSERT INTO positions
-               (position_id, market_id, token_id, trader_address, entry_price,
-                tp_price, sl_price, peak_price, size_shares, entry_time, resolve_time, status, mode)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
-            (
-                pos.position_id,
-                pos.market_id,
-                pos.token_id,
-                pos.trader_address,
-                pos.entry_price,
-                pos.tp_price,
-                pos.sl_price,
-                pos.peak_price,
-                pos.size_shares,
-                pos.entry_time,
-                pos.resolve_time,
-                mode,
-            ),
-        )
-        await db.commit()
+        async with self._write_lock:
+            await db.execute(
+                """INSERT INTO positions
+                   (position_id, market_id, token_id, trader_address, entry_price,
+                    tp_price, sl_price, peak_price, size_shares, entry_time, resolve_time, status, mode)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
+                (
+                    pos.position_id,
+                    pos.market_id,
+                    pos.token_id,
+                    pos.trader_address,
+                    pos.entry_price,
+                    pos.tp_price,
+                    pos.sl_price,
+                    pos.peak_price,
+                    pos.size_shares,
+                    pos.entry_time,
+                    pos.resolve_time,
+                    mode,
+                ),
+            )
+            await db.commit()
         logger.info("Position opened in DB: %s (mode=%s)", pos.position_id, mode)
 
     async def close_position(
@@ -161,61 +167,71 @@ class PortfolioManager:
         reason: ExitReason,
         filled_shares: Optional[float] = None,
     ) -> Optional[float]:
-        """Record a filled disposal, reducing or closing the position as appropriate."""
+        """Record a filled disposal, reducing or closing the position as appropriate.
+
+        The position update and tax-lot insert are one transaction. ``_write_lock``
+        keeps a peer writer on this connection from committing the update before
+        the insert; a failed insert rolls the position change back.
+        """
         db = self._require_db()
-        pos = await self.get_position(position_id)
-        if pos is None:
-            logger.warning("Position %s not found for closing", position_id)
-            return None
+        async with self._write_lock:
+            pos = await self.get_position(position_id)
+            if pos is None:
+                logger.warning("Position %s not found for closing", position_id)
+                return None
 
-        shares = pos.size_shares if filled_shares is None else filled_shares
-        if not 0.0 < shares <= pos.size_shares:
-            raise ValueError(f"filled_shares must be in (0, {pos.size_shares}], got {shares}")
-        pnl = pos.pnl_at(exit_price) * shares / pos.size_shares
-        closed_at = time.time()
+            shares = pos.size_shares if filled_shares is None else filled_shares
+            if not 0.0 < shares <= pos.size_shares:
+                raise ValueError(f"filled_shares must be in (0, {pos.size_shares}], got {shares}")
+            pnl = pos.pnl_at(exit_price) * shares / pos.size_shares
+            closed_at = time.time()
+            try:
+                if shares < pos.size_shares:
+                    cur = await db.execute(
+                        """UPDATE positions SET size_shares=?, realized_pnl=COALESCE(realized_pnl, 0) + ?
+                           WHERE position_id=? AND status='open' AND size_shares=?""",
+                        (pos.size_shares - shares, pnl, position_id, pos.size_shares),
+                    )
+                else:
+                    cur = await db.execute(
+                        """UPDATE positions SET status='closed', exit_price=?, exit_reason=?,
+                           realized_pnl=COALESCE(realized_pnl, 0) + ?, closed_at=?
+                           WHERE position_id=? AND status='open'""",
+                        (exit_price, reason.name, pnl, closed_at, position_id),
+                    )
+                if cur.rowcount != 1:
+                    await db.rollback()
+                    logger.warning("Position %s was already closed or changed", position_id)
+                    return None
 
-        if shares < pos.size_shares:
-            cur = await db.execute(
-                """UPDATE positions SET size_shares=?, realized_pnl=COALESCE(realized_pnl, 0) + ?
-                   WHERE position_id=? AND status='open' AND size_shares=?""",
-                (pos.size_shares - shares, pnl, position_id, pos.size_shares),
-            )
-        else:
-            cur = await db.execute(
-                """UPDATE positions SET status='closed', exit_price=?, exit_reason=?,
-                   realized_pnl=COALESCE(realized_pnl, 0) + ?, closed_at=?
-                   WHERE position_id=? AND status='open'""",
-                (exit_price, reason.name, pnl, closed_at, position_id),
-            )
-        if cur.rowcount != 1:
-            logger.warning("Position %s was already closed or changed", position_id)
-            return None
-
-        cost_basis = pos.entry_price * shares
-        proceeds = exit_price * shares
-        holding_seconds = max(0.0, closed_at - pos.entry_time)
-        term = "long" if holding_seconds > _LONG_TERM_HOLDING_SECONDS else "short"
-        await db.execute(
-            """INSERT INTO realized_lots
-                (position_id, token_id, trader_address, shares, cost_basis,
-                 proceeds, realized_pnl, acquired_at, disposed_at,
-                 holding_seconds, term)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                position_id,
-                pos.token_id,
-                pos.trader_address,
-                shares,
-                cost_basis,
-                proceeds,
-                pnl,
-                pos.entry_time,
-                closed_at,
-                holding_seconds,
-                term,
-            ),
-        )
-        await db.commit()
+                cost_basis = pos.entry_price * shares
+                proceeds = exit_price * shares
+                holding_seconds = max(0.0, closed_at - pos.entry_time)
+                term = "long" if holding_seconds > _LONG_TERM_HOLDING_SECONDS else "short"
+                await db.execute(
+                    """INSERT INTO realized_lots
+                        (position_id, token_id, trader_address, shares, cost_basis,
+                         proceeds, realized_pnl, acquired_at, disposed_at,
+                         holding_seconds, term)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        position_id,
+                        pos.token_id,
+                        pos.trader_address,
+                        shares,
+                        cost_basis,
+                        proceeds,
+                        pnl,
+                        pos.entry_time,
+                        closed_at,
+                        holding_seconds,
+                        term,
+                    ),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
         action = "reduced" if shares < pos.size_shares else "closed"
         logger.info("Position %s: %s reason=%s pnl=%.4f", action, position_id, reason.name, pnl)
         return pnl
@@ -265,13 +281,27 @@ class PortfolioManager:
         return [_row_to_position(row) for row in rows]
 
     async def get_position(self, position_id: str) -> Optional[Position]:
-        """Return the position with the given id, or None if not found."""
+        """Return the position with the given id, open or closed, or None if not found."""
         db = self._require_db()
         cursor = await db.execute("SELECT * FROM positions WHERE position_id=?", (position_id,))
         row = await cursor.fetchone()
         if row is None:
             return None
         return _row_to_position(row)
+
+    async def is_position_open(self, position_id: str) -> bool:
+        """Return whether this id currently has an open row.
+
+        ``get_position`` stays the historical lookup and still returns closed
+        rows. Paper exit submission uses this so a stale caller cannot sell a
+        position that has already closed.
+        """
+        db = self._require_db()
+        cursor = await db.execute(
+            "SELECT 1 FROM positions WHERE position_id=? AND status='open' LIMIT 1",
+            (position_id,),
+        )
+        return await cursor.fetchone() is not None
 
     async def get_position_by_token(self, token_id: str) -> Optional[Position]:
         """Return a single open position for the given token id, or None if none exists."""
@@ -306,11 +336,12 @@ class PortfolioManager:
     async def update_peak_price(self, position_id: str, peak_price: float) -> None:
         """Update the stored peak_price for a position (used for trailing-stop tracking)."""
         db = self._require_db()
-        await db.execute(
-            "UPDATE positions SET peak_price=? WHERE position_id=?",
-            (peak_price, position_id),
-        )
-        await db.commit()
+        async with self._write_lock:
+            await db.execute(
+                "UPDATE positions SET peak_price=? WHERE position_id=?",
+                (peak_price, position_id),
+            )
+            await db.commit()
 
     async def batch_update_peak_prices(self, updates: dict) -> None:
         """Update peak_price for multiple positions in a single transaction (H11 debounced flush).
@@ -321,11 +352,12 @@ class PortfolioManager:
         if not updates:
             return
         db = self._require_db()
-        await db.executemany(
-            "UPDATE positions SET peak_price=? WHERE position_id=?",
-            ((peak, position_id) for position_id, peak in updates.items()),
-        )
-        await db.commit()
+        async with self._write_lock:
+            await db.executemany(
+                "UPDATE positions SET peak_price=? WHERE position_id=?",
+                ((peak, position_id) for position_id, peak in updates.items()),
+            )
+            await db.commit()
 
     async def get_open_unrealized_pnl_conservative(self) -> float:
         """Return sum of (sl_price - entry_price)*size_shares for all open positions.
