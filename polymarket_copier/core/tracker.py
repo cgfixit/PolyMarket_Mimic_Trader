@@ -150,15 +150,30 @@ class TraderStats:
     total_pnl: float  # Leaderboard aggregate PnL, in DOLLARS
     trade_count: int
     win_rate: float
-    # Per round-trip RETURN ON CAPITAL (ROI fractions, not dollars). This keeps
-    # the Sharpe proxy / mean / stddev size-independent. total_pnl above stays
-    # in dollars for the min_total_pnl eligibility filter.
+    # One ROI fraction per inventory cycle (flat-to-flat on a market/token),
+    # not dollars and not one entry per fill. Fills that close the same
+    # position share a realized-cost denominator, so a 1-share sale cannot
+    # outvote the rest of the lot. Across cycles the mean stays equal-weight,
+    # which keeps a 5% round trip size-independent. total_pnl stays in dollars
+    # for the min_total_pnl eligibility filter.
     pnl_per_trade: List[float] = field(default_factory=list)
     last_trade_time: float = 0.0
+    # Cash of shares actually matched. This is the ROI denominator.
+    realized_cost_usdc: float = 0.0
+    realized_proceeds_usdc: float = 0.0
+    # Sells or redemptions with no remaining buy inventory. Not a zero-cost win.
+    unpaired_sell_shares: float = 0.0
+    unpaired_sell_proceeds_usdc: float = 0.0
+    # Reward / income cash. Kept out of matched ROI.
+    income_usdc: float = 0.0
+    # Cost of shares still open when the window ends. A worthless expiry emits
+    # no redeem, so this cost is unresolved and is not booked as a loss.
+    worthless_expiry_uncertainty_usdc: float = 0.0
+    open_shares: float = 0.0
 
     @property
     def mean_pnl(self) -> float:
-        """Mean per-trade ROI fraction (e.g. 0.10 = +10% average return)."""
+        """Equal-weight mean of per-cycle ROI fractions (e.g. 0.10 = +10%)."""
         return statistics.mean(self.pnl_per_trade) if self.pnl_per_trade else 0.0
 
     @property
@@ -549,6 +564,135 @@ class TrackerClient:
         return await wallet_rows(session, self._data_api, address, self.cfg.activity_fetch_limit, "TRADE,REDEEM")
 
 
+def _positive_float(value: object) -> float | None:
+    """Finite float > 0, or None. Bool is rejected so True is not treated as 1."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def _blank_inventory() -> dict:
+    return {"lots": [], "cost": 0.0, "proceeds": 0.0, "trade_id": "", "ts": 0.0}
+
+
+def _lot_shares(state: dict | None) -> float:
+    if not state:
+        return 0.0
+    return sum(lot["shares"] for lot in state["lots"])
+
+
+def _shares_and_cash(item: dict, unit_price: float, close_all: float | None = None) -> tuple[float, float]:
+    """Share quantity and cash for one buy, sell, or redemption.
+
+    ``size`` is the share count when present. Cash prefers ``usdcSize`` and
+    otherwise is ``shares * unit_price``. A redemption that names neither size
+    nor cash closes ``close_all`` shares (the still-open lots).
+    """
+    size = _positive_float(item.get("size"))
+    if size is not None:
+        cash = activity_notional_usdc(item)
+        if cash <= _EPSILON and unit_price > _EPSILON:
+            cash = size * unit_price
+        if not math.isfinite(cash) or cash <= _EPSILON:
+            return 0.0, 0.0
+        return size, cash
+
+    cash = activity_notional_usdc(item)
+    if math.isfinite(cash) and cash > _EPSILON and unit_price > _EPSILON:
+        return cash / unit_price, cash
+    if close_all is not None and close_all > _EPSILON and unit_price > _EPSILON:
+        return close_all, close_all * unit_price
+    return 0.0, 0.0
+
+
+def _consume_lots(lots: list[dict], shares: float, cash: float) -> tuple[float, float, float, float]:
+    """FIFO-consume ``shares`` from ``lots``.
+
+    Returns matched cost, matched proceeds, unmatched shares, unmatched proceeds.
+    Only the shares sold are removed; a partial sale leaves the rest of the lot open.
+    Proceeds are the event's cash pro-rated by shares, so a sell that spans
+    several lots still conserves the observed cash.
+    """
+    if shares <= _EPSILON or not math.isfinite(cash) or cash < 0:
+        return 0.0, 0.0, 0.0, 0.0
+    remaining = shares
+    matched_cost = 0.0
+    matched_proceeds = 0.0
+    while lots and remaining > _EPSILON:
+        lot = lots[0]
+        take = remaining if remaining < lot["shares"] else lot["shares"]
+        if take <= _EPSILON:
+            lots.pop(0)
+            continue
+        matched_cost += take * lot["unit_cost"]
+        matched_proceeds += cash * (take / shares)
+        lot["shares"] -= take
+        remaining -= take
+        if lot["shares"] <= _EPSILON:
+            lots.pop(0)
+    unmatched_shares = remaining if remaining > _EPSILON else 0.0
+    unmatched_proceeds = cash * (unmatched_shares / shares) if unmatched_shares > _EPSILON else 0.0
+    return matched_cost, matched_proceeds, unmatched_shares, unmatched_proceeds
+
+
+def _book_realization(
+    state: dict | None,
+    market_id: str,
+    shares: float,
+    cash: float,
+    trade_id: str,
+    ts: float,
+    records: list[TradeRecord],
+    realized: dict,
+) -> tuple[float, float]:
+    """Consume ``shares`` FIFO and return the unmatched share count and cash."""
+    lots = state["lots"] if state is not None else []
+    matched_cost, matched_proceeds, unmatched_shares, unmatched_proceeds = _consume_lots(lots, shares, cash)
+    if state is not None and matched_cost > _EPSILON:
+        state["cost"] += matched_cost
+        state["proceeds"] += matched_proceeds
+        state["trade_id"] = trade_id
+        state["ts"] = ts
+        # Flat inventory closes the cycle. A partial scale-out waits so later
+        # fills of the same lot share this cost denominator.
+        if not state["lots"]:
+            _emit_closed_cycle(state, market_id, records, realized)
+    return unmatched_shares, unmatched_proceeds
+
+
+def _emit_closed_cycle(state: dict, market_id: str, records: list[TradeRecord], realized: dict) -> None:
+    """Book one cycle ROI = (proceeds - cost) / cost for the shares already sold.
+
+    Called when the token goes flat, and again at the end of the window for a
+    scale-out that is still open. The denominator is realized cost, not the
+    original lot and not the first fill.
+    """
+    cost = state["cost"]
+    proceeds = state["proceeds"]
+    if cost <= _EPSILON:
+        return
+    net = proceeds - cost
+    records.append(
+        TradeRecord(
+            trade_id=state["trade_id"],
+            market_id=market_id,
+            pnl=net / cost,
+            is_win=net > 0.0,
+            executed_at=state["ts"],
+        )
+    )
+    realized["cost"] += cost
+    realized["proceeds"] += proceeds
+    state["cost"] = 0.0
+    state["proceeds"] = 0.0
+
+
 def _compute_trader_stats(
     address: str,
     pseudonym: str,
@@ -560,16 +704,19 @@ def _compute_trader_stats(
 
     SCORING ON RETURN ON CAPITAL (ROI)
     -----------------------------------
-    Per-trade values stored in pnl_per_trade are ROI fractions, not absolute dollars.
-    For each completed round-trip:
-        pnl_dollars = (exit_price − entry_price) × buy_shares
-        cost_basis  = entry_price × buy_shares   (capital put at risk)
-        roi         = pnl_dollars / cost_basis
+    pnl_per_trade holds one ROI fraction per inventory cycle, not dollars and
+    not one entry per fill. A cycle is a market/token position from flat back
+    to flat. Buys open FIFO lots. Each sell or redemption consumes only the
+    shares it names; the rest of the lot stays open.
 
-    This makes the Sharpe proxy, mean, and stddev size-independent: a trader who
-    consistently makes 5% per trade scores the same whether notional was $10 or
-    $10,000 — key for a small-bankroll copy bot. total_pnl stays in dollars (the
-    leaderboard aggregate used by min_total_pnl eligibility filter).
+        realized_cost     = sum(unit_cost × shares consumed)
+        realized_proceeds = cash of those shares
+        roi               = (realized_proceeds − realized_cost) / realized_cost
+
+    Split fills of one position therefore cannot equal-weight a 1-share winner
+    against the rest of the lot. Across cycles the mean stays equal-weight, so
+    a trader who makes 5% per round trip still scores the same whether notional
+    was $10 or $10,000. total_pnl stays in dollars (leaderboard aggregate).
 
     RESOLUTION AWARENESS
     --------------------
@@ -577,25 +724,36 @@ def _compute_trader_stats(
     resolution — never SOLD, but REDEEMED when the market resolves (winning shares
     pay $1.00, losing shares pay $0.00). We treat token-attributable redemption/claim
     records as realizing events so held-to-resolution outcomes can be counted.
+    A redemption that names a size closes that many shares; one that names neither
+    size nor cash closes whatever lots are still open.
 
     LIMITATION (honest accounting): we can only credit redemptions we OBSERVE in the
     activity feed. Current redemption rows may omit the token asset and are excluded
     rather than guessed. Losing positions expiring worthless typically emit NO redeem
-    record — nothing to redeem — so those losses remain uncounted. This biases observed
-    win_rate UPWARD for traders who hold losers to worthless expiry.
+    record — nothing to redeem — so those losses remain uncounted. Their cost is
+    reported on worthless_expiry_uncertainty_usdc and is not folded into ROI.
+    This still biases observed win_rate UPWARD for traders who hold losers to expiry.
 
-    Partial data is excluded rather than estimated.
+    Unmatched sells (unpaired_sell_*) and reward/income cash (income_usdc) stay
+    off the matched-trade stats. Partial data is excluded rather than estimated.
     """
     trade_records: List[TradeRecord] = []
     last_trade_ts = 0.0
+    realized = {"cost": 0.0, "proceeds": 0.0}
+    unpaired_sell_shares = 0.0
+    unpaired_sell_proceeds = 0.0
+    income_usdc = 0.0
 
-    # Pair BUY and SELL events for the same market/token to estimate PnL.
-    open_buys: Dict[Tuple[str, str], List[dict]] = {}
+    # Open FIFO lots plus the current cycle's realized cost and proceeds.
+    inventories: Dict[Tuple[str, str], dict] = {}
 
     # Activity record types that REALIZE an open position by paying it out at
     # resolution (vs. selling it on the order book). Matched case-insensitively
     # against the same `type` field the BUY/SELL branch parses.
     _REDEEM_TYPES = ("redeem", "claim")
+    # Cash that is not a directional position. Booked separately so it cannot
+    # close a lot or move ROI.
+    _INCOME_TYPES = ("reward", "rewards", "income", "yield", "rebate")
 
     ordered_activity = sorted(
         activity,
@@ -603,6 +761,12 @@ def _compute_trader_stats(
     )
     for item in ordered_activity:
         item_type = activity_type(item)
+        if item_type in _INCOME_TYPES:
+            cash = activity_notional_usdc(item)
+            if math.isfinite(cash) and cash > 0:
+                income_usdc += cash
+            continue
+
         is_redeem = item_type in _REDEEM_TYPES
         if not is_trade_activity(item) and not is_redeem:
             continue
@@ -615,15 +779,14 @@ def _compute_trader_stats(
 
         try:
             price = float(item.get("price", 0))
-            size = activity_notional_usdc(item)
         except (ValueError, TypeError):
             continue
-        if not math.isfinite(price) or not math.isfinite(size):
+        if not math.isfinite(price):
             continue
         if is_redeem:
             if not 0 <= price <= 1:
                 continue
-        elif not 0 < price <= 1 or size <= 0:
+        elif not 0 < price <= 1:
             continue
 
         ts_raw = item.get("timestamp", item.get("createdAt", 0))
@@ -631,60 +794,63 @@ def _compute_trader_stats(
         last_trade_ts = max(last_trade_ts, ts)
 
         key = (market_id, token_id)
+        state = inventories.get(key)
+
+        if not is_redeem and side == "BUY":
+            shares, cash = _shares_and_cash(item, price)
+            if shares <= _EPSILON or cash <= _EPSILON:
+                continue
+            if state is None:
+                state = _blank_inventory()
+                inventories[key] = state
+            state["lots"].append({"shares": shares, "unit_cost": cash / shares})
+            continue
 
         if is_redeem:
-            # A redemption closes any still-open FIFO buy(s) for this
-            # (market, token) at the payout price. Winning Polymarket shares
-            # redeem at $1.00. If the record carries an explicit per-share
-            # price, prefer it; otherwise default winning redemptions to 1.0.
-            payout_price = price if price > 0 else 1.0
-            while open_buys.get(key):
-                buy = open_buys[key].pop(0)  # FIFO: oldest open buy first
-                # Use buy-side shares: position size was fixed at entry.
-                buy_shares = buy["size"] / max(buy["price"], _EPSILON)
-                pnl_dollars = (payout_price - buy["price"]) * buy_shares
-                # Score by ROI, not absolute dollars.
-                cost_basis = buy["price"] * buy_shares
-                if cost_basis <= _EPSILON:
-                    # Zero-cost basis makes ROI undefined; skip it.
-                    continue
-                roi = pnl_dollars / cost_basis
-                trade_records.append(
-                    TradeRecord(
-                        trade_id=activity_id(item),
-                        market_id=market_id,
-                        pnl=roi,  # ROI fraction
-                        is_win=pnl_dollars > 0,
-                        executed_at=ts,
-                    )
-                )
+            # Winning Polymarket shares redeem at $1.00. Prefer an explicit
+            # per-share price; otherwise default the payout to 1.0.
+            unit_price = price if price > _EPSILON else 1.0
+            shares, cash = _shares_and_cash(item, unit_price, close_all=_lot_shares(state))
+        elif side == "SELL":
+            shares, cash = _shares_and_cash(item, price)
+        else:
+            continue
+        if shares <= _EPSILON or cash <= _EPSILON:
+            continue
 
-        elif side == "BUY":
-            if key not in open_buys:
-                open_buys[key] = []
-            open_buys[key].append({"price": price, "size": size, "ts": ts})
+        unmatched_shares, unmatched_proceeds = _book_realization(
+            state,
+            market_id,
+            shares,
+            cash,
+            activity_id(item),
+            ts,
+            trade_records,
+            realized,
+        )
+        if unmatched_shares > _EPSILON:
+            unpaired_sell_shares += unmatched_shares
+            unpaired_sell_proceeds += unmatched_proceeds
 
-        elif side == "SELL" and key in open_buys and open_buys[key]:
-            buy = open_buys[key].pop(0)  # FIFO matching
-            # Use buy-side shares: the position size was fixed at entry, not at exit.
-            buy_shares = buy["size"] / max(buy["price"], _EPSILON)
-            pnl_dollars = (price - buy["price"]) * buy_shares
-            # Score by return on capital, not absolute dollars.
-            cost_basis = buy["price"] * buy_shares
-            if cost_basis <= _EPSILON:
-                # Zero-cost basis (price ~0) makes ROI undefined; skip it.
+    open_shares = 0.0
+    uncertainty = 0.0
+    for (market_id, _token_id), state in inventories.items():
+        for lot in state["lots"]:
+            if lot["shares"] <= _EPSILON:
                 continue
-            roi = pnl_dollars / cost_basis
-            trade_records.append(
-                TradeRecord(
-                    trade_id=activity_id(item),
-                    market_id=market_id,
-                    pnl=roi,  # ROI fraction, e.g. 0.10 = +10%
-                    is_win=pnl_dollars > 0,
-                    executed_at=ts,
-                )
-            )
+            open_shares += lot["shares"]
+            uncertainty += lot["shares"] * lot["unit_cost"]
+        _emit_closed_cycle(state, market_id, trade_records, realized)
 
+    accounting = dict(
+        realized_cost_usdc=realized["cost"],
+        realized_proceeds_usdc=realized["proceeds"],
+        unpaired_sell_shares=unpaired_sell_shares,
+        unpaired_sell_proceeds_usdc=unpaired_sell_proceeds,
+        income_usdc=income_usdc,
+        worthless_expiry_uncertainty_usdc=uncertainty,
+        open_shares=open_shares,
+    )
     if not trade_records:
         return TraderStats(
             address=address,
@@ -694,20 +860,19 @@ def _compute_trader_stats(
             win_rate=0.0,
             pnl_per_trade=[],
             last_trade_time=last_trade_ts,
+            **accounting,
         )
 
     wins = sum(1 for t in trade_records if t.is_win)
-    win_rate = wins / len(trade_records)
-    pnl_per_trade = [t.pnl for t in trade_records]
-
     return TraderStats(
         address=address,
         pseudonym=pseudonym,
         total_pnl=total_pnl,
         trade_count=len(trade_records),
-        win_rate=win_rate,
-        pnl_per_trade=pnl_per_trade,
+        win_rate=wins / len(trade_records),
+        pnl_per_trade=[t.pnl for t in trade_records],
         last_trade_time=last_trade_ts,
+        **accounting,
     )
 
 
