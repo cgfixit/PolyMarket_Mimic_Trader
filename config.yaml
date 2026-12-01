@@ -8,7 +8,7 @@ metrics_refresh_seconds: 5.0      # M16: gauge refresh interval
 trader_selection:
   min_pnl: 10000
   min_win_rate: 0.55
-  min_trades: 150                   # M12: must match config.py default; 50 makes winner's-curse selection a near-certainty
+  min_trades: 50                    # must match config.py default; cycle gate inside the 500-row window
   rebalance_days: 7
   half_life_days: 7                 # L4: must match config.py default; 14 let dormant traders retain score
   max_top_traders: 5
