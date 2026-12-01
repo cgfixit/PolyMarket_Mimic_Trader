@@ -27,9 +27,10 @@ class _FiniteConfigModel(BaseModel):
 class TraderSelectionConfig(_FiniteConfigModel):
     min_pnl: float = 10000
     min_win_rate: float = 0.55
-    # M12: raised from 50 to 150 — at n=50 the 95% CI on a 55% win rate spans
-    # ±14%, making winner's curse on top-k selection a near-certainty.
-    min_trades: int = 150
+    # Closed inventory cycles inside the 500-row activity window.
+    # M12 had raised this to 150. On the 2026-12-01 monthly sample that
+    # gate selected nobody (0/40); 50 selected 5/40.
+    min_trades: int = 50
     rebalance_days: int = 7
     # L4: dropped from 14 → 7 days for faster recency decay.
     half_life_days: float = 7.0
