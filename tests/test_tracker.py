@@ -384,11 +384,11 @@ class TestComputeTraderStats:
             },
         ]
         stats = _compute_trader_stats("0xabc", "Name", 50000, activity)
-        # No realizing event → no TradeRecord produced (no win/loss credited).
-        # (trade_count falls back to len(activity) when there are zero records,
-        # matching the pre-existing no-trades fallback path — unchanged.)
+        # No realizing event → no TradeRecord. trade_count is closed cycles, so
+        # a still-open buy is 0, not len(activity).
         assert stats.pnl_per_trade == []
         assert stats.win_rate == 0.0
+        assert stats.trade_count == 0
 
     def test_mixed_sell_round_trip_and_held_to_resolution_redeem(self):
         # One actively-sold round-trip plus one held-to-resolution redeem on a
@@ -440,6 +440,120 @@ class TestComputeTraderStats:
         # round-trip: pnl_dollars=20.0, cost_basis=100.0, roi=0.2
         # redeem: pnl_dollars=80.0, cost_basis=20.0, roi=4.0
         assert sorted(stats.pnl_per_trade) == [pytest.approx(0.2), pytest.approx(4.0)]
+
+
+class TestRedeemPayoutAndCycleCount:
+    """Issue #178: v2 redeem payouts and empty-window cycle counts.
+
+    Data API v2 redeem rows carry price 0 and an explicit usdc_size, including 0.
+    A missing payout field still defaults to $1/share. A window with no flat-to-flat
+    cycle reports zero cycles, not the raw activity length.
+    """
+
+    @staticmethod
+    def _v2(
+        type_: str,
+        *,
+        price: float,
+        size: float,
+        ts: int,
+        tx: str,
+        usdc_size: float | None,
+        side: str | None = None,
+    ) -> dict:
+        """One v2 activity row: condition_id, token_id, price, size, usdc_size."""
+        row = {
+            "proxy_wallet": "0x" + "a" * 40,
+            "condition_id": "0x" + "1" * 64,
+            "token_id": "123",
+            "transaction_hash": tx,
+            "type": type_,
+            "price": price,
+            "size": size,
+            "timestamp": ts,
+        }
+        if side is not None:
+            row["side"] = side
+        if usdc_size is not None:
+            row["usdc_size"] = usdc_size
+        return row
+
+    def _buy(self, price: float, shares: float, usdc: float, ts: int = 1_700_000_000) -> dict:
+        return self._v2("TRADE", price=price, size=shares, usdc_size=usdc, ts=ts, side="BUY", tx="0xbuy")
+
+    def _redeem(self, shares: float, usdc: float | None, ts: int = 1_700_002_000) -> dict:
+        return self._v2("REDEEM", price=0, size=shares, usdc_size=usdc, ts=ts, tx="0xredeem")
+
+    def test_one_dollar_payout_redeem_is_a_win(self):
+        """usdc_size == size is a $1/share winner. Buy 10 @ 0.40, redeem pays 10."""
+        stats = _compute_trader_stats("0xabc", "Name", 50000, [self._buy(0.40, 10, 4.0), self._redeem(10, 10.0)])
+        assert stats.trade_count == 1
+        assert stats.win_rate == 1.0
+        assert stats.pnl_per_trade == [pytest.approx(1.5)]
+        assert stats.realized_cost_usdc == pytest.approx(4.0)
+        assert stats.realized_proceeds_usdc == pytest.approx(10.0)
+        assert stats.open_shares == pytest.approx(0.0)
+
+    def test_zero_payout_redeem_closes_the_lot_as_a_loss(self):
+        """An explicit usdc_size of 0 is a total loss, not a $1/share winner."""
+        stats = _compute_trader_stats("0xabc", "Name", 50000, [self._buy(0.40, 10, 4.0), self._redeem(10, 0.0)])
+        assert stats.trade_count == 1
+        assert stats.win_rate == 0.0
+        assert stats.pnl_per_trade == [pytest.approx(-1.0)]
+        assert stats.realized_cost_usdc == pytest.approx(4.0)
+        assert stats.realized_proceeds_usdc == pytest.approx(0.0)
+        assert stats.open_shares == pytest.approx(0.0)
+        assert stats.worthless_expiry_uncertainty_usdc == pytest.approx(0.0)
+
+    def test_camel_case_zero_payout_is_a_loss(self):
+        """The camelCase payout field is the same explicit zero, not a missing field."""
+        redeem = self._redeem(10, None)
+        redeem["usdcSize"] = 0
+        stats = _compute_trader_stats("0xabc", "Name", 50000, [self._buy(0.40, 10, 4.0), redeem])
+        assert stats.win_rate == 0.0
+        assert stats.pnl_per_trade == [pytest.approx(-1.0)]
+        assert stats.realized_proceeds_usdc == pytest.approx(0.0)
+        assert stats.open_shares == pytest.approx(0.0)
+
+    def test_half_payout_redeem_is_a_partial_loss(self):
+        """usdc_size of 0.5 per share against an 0.80 entry is a partial loss."""
+        stats = _compute_trader_stats("0xabc", "Name", 50000, [self._buy(0.80, 10, 8.0), self._redeem(10, 5.0)])
+        assert stats.trade_count == 1
+        assert stats.win_rate == 0.0
+        assert stats.pnl_per_trade == [pytest.approx(-0.375)]
+        assert stats.realized_cost_usdc == pytest.approx(8.0)
+        assert stats.realized_proceeds_usdc == pytest.approx(5.0)
+        assert stats.open_shares == pytest.approx(0.0)
+
+    def test_omitted_payout_field_still_defaults_to_one_dollar(self):
+        """No usdc_size key keeps the $1/share fallback. price 0 must not block it."""
+        redeem = self._redeem(10, None)
+        assert "usdc_size" not in redeem
+        stats = _compute_trader_stats("0xabc", "Name", 50000, [self._buy(0.40, 10, 4.0), redeem])
+        assert stats.trade_count == 1
+        assert stats.win_rate == 1.0
+        assert stats.pnl_per_trade == [pytest.approx(1.5)]
+
+    def test_open_inventory_reports_zero_cycles(self):
+        """A buy with no sell or redeem is zero cycles, not len(activity)."""
+        stats = _compute_trader_stats("0xabc", "Name", 50000, [self._buy(0.40, 10, 4.0)])
+        assert stats.trade_count == 0
+        assert stats.pnl_per_trade == []
+        assert stats.win_rate == 0.0
+        assert stats.open_shares == pytest.approx(10.0)
+
+    def test_redeem_window_without_buys_reports_zero_cycles(self):
+        """Redeems whose buys fell outside the fetch are not len(activity) cycles."""
+        window = [
+            self._redeem(10, 0.0, ts=1_700_000_100),
+            self._v2("REDEEM", price=0, size=4, usdc_size=0.0, ts=1_700_000_200, tx="0xredeem2"),
+        ]
+        stats = _compute_trader_stats("0xabc", "Name", 50000, window)
+        assert stats.trade_count == 0
+        assert stats.pnl_per_trade == []
+        assert stats.win_rate == 0.0
+        assert stats.unpaired_sell_shares == pytest.approx(14.0)
+        assert stats.unpaired_sell_proceeds_usdc == pytest.approx(0.0)
 
 
 class TestReturnsBasedScoring:
