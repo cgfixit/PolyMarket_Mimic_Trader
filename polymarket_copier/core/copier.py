@@ -853,10 +853,12 @@ class CopyTrader:
         """Place a SELL order with retry/backoff and close the DB record only after a confirmed fill."""
         # The exit lock does not cover a sweep that is still awaiting its quote.
         # When that quote returns, the tick path may already have closed the row.
-        # get_position remains the historical lookup (closed rows included);
-        # a paper SELL has to see a currently open row or the same shares sell twice.
-        if self.config.mode == "paper" and not await self.portfolio.is_position_open(pos.position_id):
-            logger.info("Paper exit skipped for %s — position is not open", pos.position_id)
+        # get_position remains the historical lookup (closed rows included).
+        # The recheck is not paper-only: a second live SELL for a closed row
+        # can fill shares held for another position on the same token, and
+        # close_position then returns None so that fill is never booked.
+        if not await self.portfolio.is_position_open(pos.position_id):
+            logger.info("Exit skipped for %s — position is not open", pos.position_id)
             return
         db_pos = await self.portfolio.get_position(pos.position_id)
         if db_pos is not None and db_pos.size_shares != pos.size_shares:
