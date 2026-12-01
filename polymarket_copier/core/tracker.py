@@ -166,8 +166,9 @@ class TraderStats:
     unpaired_sell_proceeds_usdc: float = 0.0
     # Reward / income cash. Kept out of matched ROI.
     income_usdc: float = 0.0
-    # Cost of shares still open when the window ends. A worthless expiry emits
-    # no redeem, so this cost is unresolved and is not booked as a loss.
+    # Cost of shares still open when the window ends. An observed zero-payout
+    # redeem is a realized loss; shares with no redeem row stay here and are
+    # not booked as a loss.
     worthless_expiry_uncertainty_usdc: float = 0.0
     open_shares: float = 0.0
 
@@ -611,6 +612,54 @@ def _shares_and_cash(item: dict, unit_price: float, close_all: float | None = No
     return 0.0, 0.0
 
 
+def _stated_usdc_size(item: dict) -> tuple[bool, float | None]:
+    """Return whether a payout field is present, and its finite value >= 0.
+
+    ``usdc_size`` wins over ``usdcSize``, matching ``activity_notional_usdc``.
+    An explicit 0 is a payout. A present value that is not a finite number >= 0
+    yields ``(True, None)`` so the caller does not invent a $1 winner.
+    """
+    if "usdc_size" in item:
+        raw = item["usdc_size"]
+    elif "usdcSize" in item:
+        raw = item["usdcSize"]
+    else:
+        return False, None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return True, None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return True, None
+    if not math.isfinite(parsed) or parsed < 0:
+        return True, None
+    return True, parsed
+
+
+def _redeem_payout(item: dict, price: float, open_shares: float) -> tuple[float, float] | None:
+    """Shares and cash for one redeem.
+
+    An explicit finite payout field is the cash, including zero. The $1/share
+    fallback applies only when that field is absent. ``None`` means the field
+    is present but not a usable payout, so the row must be skipped.
+    """
+    present, payout = _stated_usdc_size(item)
+    if not present:
+        unit_price = price if price > _EPSILON else 1.0
+        return _shares_and_cash(item, unit_price, close_all=open_shares)
+    if payout is None:
+        return None
+    size = _positive_float(item.get("size"))
+    if size is not None:
+        return size, payout
+    # No share count: a zero (or dust) payout closes the open lots at that cash.
+    # _shares_and_cash would replace the zero with $1/share.
+    if payout <= _EPSILON:
+        return open_shares, payout
+    unit_price = price if price > _EPSILON else 1.0
+    return _shares_and_cash(item, unit_price, close_all=open_shares)
+
+
 def _consume_lots(lots: list[dict], shares: float, cash: float) -> tuple[float, float, float, float]:
     """FIFO-consume ``shares`` from ``lots``.
 
@@ -724,15 +773,17 @@ def _compute_trader_stats(
     resolution — never SOLD, but REDEEMED when the market resolves (winning shares
     pay $1.00, losing shares pay $0.00). We treat token-attributable redemption/claim
     records as realizing events so held-to-resolution outcomes can be counted.
-    A redemption that names a size closes that many shares; one that names neither
-    size nor cash closes whatever lots are still open.
+    A redemption that names a size closes that many shares. When ``usdc_size`` (or
+    ``usdcSize``) is present and a finite number >= 0, that cash is the payout,
+    including an explicit zero. The $1/share fallback applies only when the payout
+    field is absent. A row that names neither size nor cash closes whatever lots
+    are still open, at $1 only in that fallback.
 
     LIMITATION (honest accounting): we can only credit redemptions we OBSERVE in the
-    activity feed. Current redemption rows may omit the token asset and are excluded
-    rather than guessed. Losing positions expiring worthless typically emit NO redeem
-    record — nothing to redeem — so those losses remain uncounted. Their cost is
-    reported on worthless_expiry_uncertainty_usdc and is not folded into ROI.
-    This still biases observed win_rate UPWARD for traders who hold losers to expiry.
+    activity feed. Rows that omit the token asset are excluded rather than guessed.
+    A position that expires with no redeem row at all stays uncounted. Its cost is
+    reported on worthless_expiry_uncertainty_usdc and is not folded into ROI, so
+    observed win_rate can still sit above the truth for losers that never appear.
 
     Unmatched sells (unpaired_sell_*) and reward/income cash (income_usdc) stay
     off the matched-trade stats. Partial data is excluded rather than estimated.
@@ -807,15 +858,18 @@ def _compute_trader_stats(
             continue
 
         if is_redeem:
-            # Winning Polymarket shares redeem at $1.00. Prefer an explicit
-            # per-share price; otherwise default the payout to 1.0.
-            unit_price = price if price > _EPSILON else 1.0
-            shares, cash = _shares_and_cash(item, unit_price, close_all=_lot_shares(state))
+            # v2 redeems report price 0. usdc_size is the payout, and 0 is a loss.
+            # $1/share is only the fallback when that field is absent.
+            quoted = _redeem_payout(item, price, _lot_shares(state))
+            if quoted is None:
+                continue
+            shares, cash = quoted
         elif side == "SELL":
             shares, cash = _shares_and_cash(item, price)
         else:
             continue
-        if shares <= _EPSILON or cash <= _EPSILON:
+        # A zero-cash redeem still consumes its lots. A zero-cash sell does not.
+        if shares <= _EPSILON or not math.isfinite(cash) or cash < 0 or (cash <= _EPSILON and not is_redeem):
             continue
 
         unmatched_shares, unmatched_proceeds = _book_realization(
@@ -852,11 +906,13 @@ def _compute_trader_stats(
         open_shares=open_shares,
     )
     if not trade_records:
+        # No flat-to-flat cycle. len(activity) counted still-open buys and
+        # redeems whose buys fell outside the fetch as if they were samples.
         return TraderStats(
             address=address,
             pseudonym=pseudonym,
             total_pnl=total_pnl,
-            trade_count=len(activity),
+            trade_count=0,
             win_rate=0.0,
             pnl_per_trade=[],
             last_trade_time=last_trade_ts,
