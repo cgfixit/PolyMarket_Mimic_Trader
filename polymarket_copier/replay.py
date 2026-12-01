@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 from polymarket_copier.api.clob_client import gross_buy_fill_price, net_sell_fill_price
 from polymarket_copier.core.tracker import TrackerConfig, TraderScorer, _compute_trader_stats
+from polymarket_copier.utils.activity import parse_activity_timestamp
 from polymarket_copier.utils.addresses import normalize_address
 
 
@@ -32,6 +33,7 @@ class HeldoutReplayReport:
     unknown_fills: int
     net_pnl_usdc: float
     net_expectancy_usdc: float | None
+    unverifiable_timestamps: list[str]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -41,6 +43,7 @@ class HeldoutReplayReport:
             "unknown_fills": self.unknown_fills,
             "net_pnl_usdc": self.net_pnl_usdc,
             "net_expectancy_usdc": self.net_expectancy_usdc,
+            "unverifiable_timestamps": self.unverifiable_timestamps,
         }
 
 
@@ -50,34 +53,46 @@ def build_heldout_report(fixture: Mapping[str, Any]) -> HeldoutReplayReport:
     ``fixture`` is intentionally a captured-decision format.  ``skipped`` and
     fill-certainty outcomes must come from a recorded decision trace; this first
     R1 slice does not duplicate the async ``CopyTrader`` decision engine.
+
+    Recency is measured at ``training_end_timestamp``, not the wall clock.
+    Activity rows after that cutoff are ignored. A historical v1 leaderboard
+    row has no ``snapshot_timestamp``; that omission is listed on the report
+    and the row is still scored. A snapshot time after the cutoff is rejected.
+    An activity timestamp that cannot be parsed is listed and left out of the
+    score, so a bad clock cannot invent a cycle.
     """
     training_end = _finite_number(fixture.get("training_end_timestamp"), "training_end_timestamp")
     leaderboard = _mapping(fixture.get("leaderboard"), "leaderboard")
     all_window = _rows(leaderboard.get("all"), "leaderboard.all")
     recent_window = _rows(leaderboard.get("recent"), "leaderboard.recent")
     activity_by_wallet = _mapping(fixture.get("activity_by_wallet"), "activity_by_wallet")
+    unverifiable: list[str] = []
 
     scorer_config = _mapping(fixture.get("scorer_config", {}), "scorer_config")
     scorer = TraderScorer(TrackerConfig(**scorer_config))
     recent_wallets = {_wallet(row, "leaderboard.recent") for row in recent_window}
+    for row in recent_window:
+        _note_snapshot(row, "leaderboard.recent", training_end, unverifiable)
     stats = []
     for row in all_window:
         wallet = _wallet(row, "leaderboard.all")
+        _note_snapshot(row, "leaderboard.all", training_end, unverifiable)
         if wallet not in recent_wallets:
             continue
         activity = _rows(
             activity_by_wallet.get(wallet, activity_by_wallet.get(str(row.get("proxyWallet", "")), [])), "activity"
         )
+        training_rows = _training_rows(activity, wallet, training_end, unverifiable)
         stats.append(
             _compute_trader_stats(
                 wallet,
                 str(row.get("userName", row.get("pseudonym", ""))),
                 _finite_number(row.get("pnl", 0.0), "leaderboard pnl"),
-                activity,
+                training_rows,
             )
         )
 
-    selected_wallets = [trader.stats.address for trader in scorer.score_many(stats)]
+    selected_wallets = [trader.stats.address for trader in scorer.score_many(stats, as_of=training_end)]
     selected = set(selected_wallets)
     decision_counts = dict.fromkeys(_OUTCOMES, 0)
     skip_reasons: dict[str, int] = {}
@@ -123,7 +138,55 @@ def build_heldout_report(fixture: Mapping[str, Any]) -> HeldoutReplayReport:
         unknown_fills=decision_counts["unknown_fill"],
         net_pnl_usdc=net_pnl_usdc,
         net_expectancy_usdc=net_pnl_usdc / known_decisions if known_decisions else None,
+        unverifiable_timestamps=sorted(unverifiable),
     )
+
+
+def _note_snapshot(row: Mapping[str, Any], context: str, training_end: float, unverifiable: list[str]) -> None:
+    """List a missing leaderboard snapshot time. Reject one after the cutoff.
+
+    Historical v1 fixtures omit ``snapshot_timestamp``. Naming that gap keeps
+    them runnable. A time that is present and later than the cutoff is
+    look-ahead and is not scored.
+    """
+    wallet = _wallet(row, context)
+    if "snapshot_timestamp" not in row:
+        unverifiable.append(f"{context} {wallet}: no snapshot timestamp")
+        return
+    raw = row.get("snapshot_timestamp")
+    try:
+        ts = parse_activity_timestamp(raw)
+    except ValueError as exc:
+        raise ValueError(f"{context} {wallet}: snapshot timestamp is not a time") from exc
+    if ts is None or not math.isfinite(ts):
+        raise ValueError(f"{context} {wallet}: snapshot timestamp is not a time")
+    if ts > training_end:
+        raise ValueError(f"{context} {wallet}: snapshot timestamp is after training_end_timestamp")
+
+
+def _training_rows(
+    rows: list[dict[str, Any]], wallet: str, training_end: float, unverifiable: list[str]
+) -> list[dict[str, Any]]:
+    """Keep activity at or before the cutoff. Drop rows whose clock cannot be read."""
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        label = str(row.get("id") or row.get("transactionHash") or row.get("transaction_hash") or "")
+        raw = row.get("timestamp", row.get("createdAt", None))
+        if raw is None:
+            unverifiable.append(f"activity {wallet} {label}: missing timestamp")
+            continue
+        try:
+            ts = parse_activity_timestamp(raw)
+        except ValueError:
+            unverifiable.append(f"activity {wallet} {label}: unparseable timestamp")
+            continue
+        if ts is None or not math.isfinite(ts):
+            unverifiable.append(f"activity {wallet} {label}: unparseable timestamp")
+            continue
+        if ts > training_end:
+            continue
+        kept.append(row)
+    return kept
 
 
 def _net_pnl_usdc(record: Mapping[str, Any], fill_fraction: float) -> float:
