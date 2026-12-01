@@ -3,9 +3,15 @@
 Formerly `PROFITABILITY_ANALYSIS_JUNE_2026.md`.
 
 **Original analysis updated:** 2026-07-20
-**Repo snapshot rechecked:** 2026-11-29, `origin/main` at `543970e886c54065ce204443f066cc3a3233a6a5`. Prior rechecks: 2026-09-21 at `120d789`; 2026-09-15 at `5bb13af`; 2026-09-11 at `d603c16` (PR #149); 2026-08-21 at `13b6563` / `de8eaf8` (PR #143); 2026-08-08 at `24321e8`.
+**Repo snapshot rechecked:** 2026-12-01, `origin/main` at `ba9231e9bfaf115d214c5ad19a9207c9eeabd4a8`. Prior rechecks: 2026-11-29 at `543970e`; 2026-09-21 at `120d789`; 2026-09-15 at `5bb13af`; 2026-09-11 at `d603c16` (PR #149); 2026-08-21 at `13b6563` / `de8eaf8` (PR #143); 2026-08-08 at `24321e8`.
 
-Dated sections below stay historical snapshots of the commit named in that section. The 2026-11-29 notes are the operator-facing status.
+Dated sections below stay historical snapshots of the commit named in that section. The 2026-12-01 note is the current redeem-scoring status. The 2026-11-29 notes remain the status of `543970e`.
+
+## 2026-12-01 status (repo facts at `ba9231e`)
+
+- **[verified repo fact]** PR #180 (`46265d5`) books an explicit zero `usdc_size` redeem as a realized loss in `tracker.py::_redeem_payout`. The lot is consumed. A redeem with no payout field still falls back to $1 per share. Shares that expire with no redeem row stay on `worthless_expiry_uncertainty_usdc` and are not a loss. A window with no closed cycle reports `trade_count == 0`.
+- **[verified repo fact]** `main.py::run_bot` still raises `ConfigError` when `config.mode == "live"`. The 2026-11-29 note that the open-row recheck runs before a simulated paper SELL still describes this commit.
+- **[inference]** None of the above is a profitability result or a legal clearance.
 
 ## 2026-11-29 status (repo facts at `543970e`)
 

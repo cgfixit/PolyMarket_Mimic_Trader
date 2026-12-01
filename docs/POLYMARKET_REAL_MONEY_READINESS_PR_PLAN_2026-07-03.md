@@ -15,10 +15,10 @@ This bot should be modernized as a realistic paper/research demo first. Real-mon
 
 ## Status note (2026-11-29)
 
-Pinned to code at `543970e886c54065ce204443f066cc3a3233a6a5`. `b1c88ce` is a docs commit on that code and does not change it. The 2026-09-21 block above is an older snapshot. Where it disagrees with this note, this note matches the code at `543970e`.
+Pinned to code at `543970e886c54065ce204443f066cc3a3233a6a5`, then corrected for redeem scoring by PR #180 (`46265d5`). `b1c88ce` and `ba9231e` are docs commits. The 2026-09-21 block above is an older snapshot. Where it disagrees with this note, this note matches `origin/main` at `ba9231e`.
 
 - Paper discovery and polling read `/v2/leaderboard` and `/v2/activity` (`data_client.py::leaderboard_rows`, `wallet_rows`). The dual window is all-time plus `recent_window_days` (default 30). `tracker.py::_leaderboard_time_period` sends that 30-day window as `time_period=month`. A refresh does not query day, week, and month together.
-- `tracker.py::_compute_trader_stats` separates matched-cycle ROI from unpaired sells, income cash, and open cost (PR #175, `ca09179`). `replay.py::build_heldout_report` and `scripts/paper_metrics_report.py` still do not emit that split. Worthless expiries are still not realized losses. Replay time separation is the fixture check that `source_timestamp` must be strictly after `training_end_timestamp`. The replay module does not fetch v2.
+- `tracker.py::_compute_trader_stats` separates matched-cycle ROI from unpaired sells, income cash, and open cost (PR #175, `ca09179`). `replay.py::build_heldout_report` and `scripts/paper_metrics_report.py` still do not emit that split. An explicit zero `usdc_size` redeem is a realized loss (PR #180, `46265d5`). A position with no redeem row is still not a realized loss. Replay time separation is the fixture check that `source_timestamp` must be strictly after `training_end_timestamp`. The replay module does not fetch v2.
 - PR #176 (`543970e`) makes a paper close a single simulated SELL and one SQLite transaction for the position update plus tax lot. `main.py::run_bot` still raises `ConfigError` when `config.mode == "live"`.
 
 ## PR 1: API Drift And Tradability Fixes
