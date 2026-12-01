@@ -2,15 +2,17 @@
 [![CodeQL – PolyMarket Mimic Trader](https://github.com/CGFixIT/PolyMarket_Mimic_Trader/actions/workflows/codeql.yml/badge.svg)](https://github.com/CGFixIT/PolyMarket_Mimic_Trader/actions/workflows/codeql.yml)
 [![CI](https://github.com/CGFixIT/PolyMarket_Mimic_Trader/actions/workflows/ci.yml/badge.svg)](https://github.com/CGFixIT/PolyMarket_Mimic_Trader/actions/workflows/ci.yml)
 
-A Python copy-trading bot that monitors traders on [Polymarket](https://polymarket.com), polls their wallets for new trades, and copies them with conservative, range-relative risk management designed specifically for prediction markets.
+A Python copy-trading bot that monitors traders on [Polymarket](https://polymarket.com) and polls their wallets for new trades. This build simulates those copies in paper mode, with range-relative risk management designed for prediction markets. It does not place live orders.
 
 ## Why This Exists
 
-Leaderboard rank is a candidate filter. It is not a measurement of delayed copy-trade returns. As recorded in `docs/PR_75_76_77_CLAIMS_NOTEPAD.md` (checked 2026-07-03, not re-fetched for this note): a secondary write-up cites a Dune figure that about 7.6% of Polymarket wallets are profitable, and this repository has not rechecked that dashboard; Gómez-Cram, Guo, Jensen & Kung (SSRN #6617059, posted April 2026) report that about 3.14% of accounts in their sample show persistent skill, largely by reacting to public news faster than the market. That result describes those accounts' own trading. This bot scores wallets with the risk-adjusted rules below and mirrors entries only in paper mode until you measure the copy path yourself. See `PROFITABILITY_ANALYSIS_2026.md`.
+Leaderboard rank is a candidate filter. It is not a measurement of delayed copy-trade returns. As recorded in `docs/PR_75_76_77_CLAIMS_NOTEPAD.md` (checked 2026-07-03, not re-fetched for this note): a secondary write-up cites a Dune figure that about 7.6% of Polymarket wallets are profitable, and this repository has not rechecked that dashboard or its cohort and period; Gómez-Cram, Guo, Jensen & Kung (SSRN #6617059, posted April 2026) report that about 3.14% of accounts in their sample show persistent skill, largely by reacting to public news faster than the market. That result describes those accounts' own trading. Neither figure is this bot's measured copy-strategy expectancy. The bot scores wallets with the rules below and, in this build, only simulates entries in paper mode. See `PROFITABILITY_ANALYSIS_2026.md`.
 
 ## Real-Money Status
 
-Paper mode is the only supported (well... recommended) runtime mode. `polymarket_copier.main::run_bot` fails closed for `--mode live` because this build uses unsupported Polymarket CLOB V1 orders. Do not fund a wallet or configure live credentials for this build.
+Paper mode is the only runtime this build will start. `polymarket_copier/main.py::run_bot` raises `ConfigError` when `config.mode == "live"`, before it creates an order session (`tests/test_main.py::test_live_mode_refuses_unsupported_clob_v1`). Do not fund a wallet or configure live credentials to check that.
+
+Order retries are not a blanket "never retry." The matrix is in `CLAUDE.md` (Money math) and `INVARIANTS.md` section 3: an entry FOK/FAK order is never retried, a resting GTC/GTD order may retry once for the confirmed-unfilled remainder after cancel-confirm, and an exit may be attempted up to 3 times. The database row closes only after a confirmed non-zero fill.
 
 ## How It Works
 
@@ -23,20 +25,22 @@ Paper mode is the only supported (well... recommended) runtime mode. `polymarket
               Dual-window filter: a wallet must appear on both the all-time
               board and the recent window (recent_window_days, default 30),
               which the client sends as time_period=month.
+              Scored activity is cached for 6h (activity_cache_ttl_hours).
 
-2. MONITOR    Poll tracked wallets every 8s for new BUY trades
-              WebSocket feeds real-time prices for open positions
-              Per-wallet activity cache reduces redundant API calls
+2. MONITOR    Poll tracked wallets for BUY and SELL activity
+              (8s base, jittered by up to ±2s). BUY rows are copy
+              candidates. SELL rows can mirror an exit.
+              WebSocket feeds prices for open positions
 
 3. COPY       Mirror entries at a flat 50% of source size, capped at 2%
               of bankroll (Kelly-capable, but disabled by default — see below)
               Skip if price worsened >2%, fell >15% from source entry,
-              volume <$5K, or market resolves <24h
-              Fee + spread checked before copying
+              is outside [0.05, 0.95], volume <$5K, or resolves <24h
+              Post-fee edge is checked with the paper slippage and fee model
 
 4. MANAGE     Range-relative TP/SL (not flat %), trailing stop,
-              per-market 8% exposure cap, daily loss circuit breaker
-              In-memory position cache for zero-latency WS exits
+              per-market 8% and total 30% exposure caps, daily loss breaker
+              In-memory position cache for the price-tick exit check
 
 5. EXIT       Automated exits on TP, SL, trailing stop, time exit,
               resolution blackout, or daily loss limit
@@ -178,14 +182,14 @@ The bot enforces multiple layers of protection:
 
 1. **Range-relative TP/SL** — thresholds adapt to token price within [0, 1]
 2. **Trailing stop** — locks in profit as price rises, never drops below hard SL
-3. **Time exit** — closes stale positions after 48h if price barely moved
-4. **Per-market exposure cap** — max 8% of bankroll in any single market
+3. **Time exit** — after 48h, closes a position whose move is under 10% of its TP–SL span and that is not in profit (`risk_manager.py::evaluate`). A profitable stale position stays open.
+4. **Exposure caps** — max 8% of bankroll in any single market, and max 30% deployed across all open positions (`risk_manager.py::_assert_total_exposure`)
 5. **Per-trader allocation cap** — max 5% of bankroll copied from any single trader
 6. **Daily loss circuit breaker** — blocks entries and liquidates all open positions after 3% daily loss; resets at UTC midnight
-7. **Resolution blackout** — never enters markets resolving within 24h
-8. **Pre-trade depth check** — verifies ask-side liquidity before BUY orders (live mode)
+7. **Resolution blackout** — never enters a market resolving within 24h, and exits an open copy that moves inside that window (`ExitReason.MARKET_RESOLVING`)
+8. **Pre-trade depth check** — a non-paper BUY checks ask-side book depth (`clob_client.py::place_order`). This build never reaches that call, because live mode is refused before an order session.
 9. **Portfolio drawdown stop** — halts new entries when equity falls 8% below its peak (persists across the daily reset); trader demotion is a separate Wilson win-rate bound check
-10. **Cooldown** — pauses new entries after 3 consecutive losing trades
+10. **Cooldown** — pauses new entries after 3 consecutive stop-loss or trailing-stop losses. A source exit or time exit does not advance that streak. A close with no reason counts. Any win resets it (`risk_manager.py::_update_cooldown`).
 11. **Staleness gate** — skips trades older than 12s at detection
 12. **Fail-closed gating** — resolves the activity condition ID with Gamma’s `/markets?condition_ids=…` filter. Missing or ambiguous metadata, unverified outcome tokens, or an unavailable price skip the copy
 13. **Cold-start guard** — first poll per wallet seeds a baseline; no copies from the backlog
@@ -215,6 +219,8 @@ pytest tests/test_chaos.py -v
 # With coverage report
 pytest --cov=polymarket_copier --cov-report=term-missing
 ```
+
+CI (`.github/workflows/ci.yml`) runs `pytest -m "not integration"` on Python 3.12 and 3.13, plus `ruff check .`, `ruff format --check .`, and `mypy polymarket_copier --ignore-missing-imports --no-strict-optional`. `requires-python` is still `>=3.10`; 3.10 and 3.11 are not in that matrix. See `CONTRIBUTING.MD`.
 
 The test suite includes:
 - **Unit tests** for every module (config, models, API clients, risk manager, tracker, portfolio, copier, monitor, sizing, addresses)
@@ -283,7 +289,7 @@ Polymarket Data API                    Polymarket CLOB WebSocket
 |-----|----------|------|---------|
 | Data API | `data-api.polymarket.com` | None | v2 leaderboard and wallet activity, using cursor-paginated public reads |
 | Gamma API | `gamma-api.polymarket.com` | None | Market discovery, resolve times |
-| CLOB API | `clob.polymarket.com` | L1/L2 | Order placement, midpoint prices |
+| CLOB API | `clob.polymarket.com` | None for midpoint | Public `GET /midpoint` token prices (`gamma_client.py::get_market_price`). The client also contains L1/L2 order code; `run_bot` refuses live mode before it would place an order. |
 | CLOB WebSocket | `ws-subscriptions-clob.polymarket.com` | None | Real-time price feeds |
 
 ## Observability

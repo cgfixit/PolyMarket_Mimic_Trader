@@ -1,6 +1,6 @@
 # Next Steps
 
-The original June 2026 implementation backlog is complete enough that it should no longer drive real-money decisions. Current `origin/main` (`543970e`) has the fee-curve, live-geoblock refusal, WebSocket heartbeat, activity-notional, and fee-key fixes. Paper discovery and polling read Data API v2. That is read-path compatibility for those two endpoints, not a live-trading certification.
+The original June 2026 implementation backlog is complete enough that it should no longer drive real-money decisions. Code on `origin/main` through `b1c88ce` (no behavior change after `543970e`) has the fee-curve, live-geoblock refusal, WebSocket heartbeat, activity-notional, and fee-key fixes. Paper discovery and polling read Data API v2. That is read-path compatibility for those two endpoints, not a live-trading certification.
 
 The remaining question is narrower: can this bot prove a net edge outside paper mode? Today the answer is still **no**.
 
