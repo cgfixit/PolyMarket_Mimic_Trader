@@ -96,7 +96,7 @@ Unless stated otherwise, "test" means `tests/test_invariants.py::<name>`.
 |---|---|---|
 | `close_position()` is single-winner: `AND status='open'` + rowcount; the loser gets `None` and must skip `record_exit`/metrics. A zero-row update rolls back | `portfolio.py::close_position` (C4) | `test_second_close_returns_none_and_records_a_single_tax_lot`; also `tests/test_portfolio.py` |
 | The position update and tax-lot insert commit or roll back together. `_write_lock` is held from the row read through `commit()`, so another writer on the connection cannot publish a closed row with zero disposals (PR #176, `543970e`) | `portfolio.py::close_position` | `tests/test_paper_close_atomicity.py` (`test_peer_writer_cannot_publish_a_closed_row_without_a_disposal`, `test_failed_disposal_insert_rolls_back_before_a_peer_can_commit`) |
-| A paper exit checks `is_position_open` inside the exit lock before a simulated SELL. `get_position` still returns closed rows. A later exit of a row that is still open sells the current DB share count | `copier.py::_exit_position_locked` | `tests/test_paper_close_atomicity.py` (`test_overlapping_sweep_and_tick_place_one_paper_sell`, `test_stale_position_after_full_close_does_not_sell_again`, `test_partial_fill_sells_only_the_remaining_shares`) |
+| Every mode checks `is_position_open` inside the exit lock before a SELL. A row that is not open returns without an order. `get_position` still returns closed rows. A later exit of a row that is still open sells the current DB share count | `copier.py::_exit_position_locked` | `tests/test_paper_close_atomicity.py` (`test_overlapping_sweep_and_tick_place_one_paper_sell`, `test_overlapping_sweep_and_tick_place_one_live_sell`, `test_stale_position_after_full_close_does_not_sell_again`, `test_partial_fill_sells_only_the_remaining_shares`) |
 | Exactly one tax lot per close | `portfolio.py::close_position` | `test_second_close_returns_none_and_records_a_single_tax_lot` |
 | Conservative unrealized PnL is never positive | `portfolio.py::get_open_unrealized_pnl_conservative` | `test_conservative_unrealized_pnl_is_never_positive` |
 | Tests use real on-disk SQLite under `tmp_path`, never `:memory:` | test convention | preflight grep |
@@ -144,8 +144,9 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
   venue response lacks fill fields.
 - ~~**DD-11**~~ **FIXED** (commit `543970e`, PR #176) — `close_position` holds
   `_write_lock` from the row read through the position update, tax-lot insert, and
-  `commit()`, and rolls back on a failed insert or a zero-row update. Paper exits
-  call `is_position_open` before a simulated SELL. Pinned by
+  `commit()`, and rolls back on a failed insert or a zero-row update. PR #183
+  (`19273087`) runs `is_position_open` before the SELL in every mode; a closed
+  row returns without an order. Pinned by
   `tests/test_paper_close_atomicity.py`.
 - ~~**DD-12**~~ **FIXED** (commit `d516586`) — `set_wallets()` clears priming for removed
   wallets, so a re-add seeds a fresh baseline. Pinned by

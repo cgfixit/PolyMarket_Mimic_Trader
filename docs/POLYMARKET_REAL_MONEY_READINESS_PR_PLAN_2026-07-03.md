@@ -21,6 +21,12 @@ Pinned to code at `543970e886c54065ce204443f066cc3a3233a6a5`, then corrected for
 - `tracker.py::_compute_trader_stats` separates matched-cycle ROI from unpaired sells, income cash, and open cost (PR #175, `ca09179`). `replay.py::build_heldout_report` and `scripts/paper_metrics_report.py` still do not emit that split. An explicit zero `usdc_size` redeem is a realized loss (PR #180, `46265d5`). A position with no redeem row is still not a realized loss. Replay time separation is the fixture check that `source_timestamp` must be strictly after `training_end_timestamp`. The replay module does not fetch v2.
 - PR #176 (`543970e`) makes a paper close a single simulated SELL and one SQLite transaction for the position update plus tax lot. `main.py::run_bot` still raises `ConfigError` when `config.mode == "live"`.
 
+## Status note (2026-12-01, `41ee52cc`)
+
+The 2026-11-29 note above still describes `ba9231e`. Its replay sentence was true there: time separation was the fixture check that a held-out `source_timestamp` must be strictly after `training_end_timestamp`. PR #182 (`171c0291`) landed after that commit.
+
+- **[verified repo fact]** `replay.py::_training_rows` keeps activity at or before `training_end_timestamp` and drops a later timestamp. A row whose clock cannot be parsed is listed on `unverifiable_timestamps` and left out of the score. `replay.py::build_heldout_report` passes that cutoff as `as_of` to `TraderScorer.score_many`. A held-out `source_timestamp` at or before `training_end_timestamp` is still rejected. The replay module still does not fetch v2.
+
 ## PR 1: API Drift And Tradability Fixes
 
 Implemented scope:
