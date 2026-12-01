@@ -3,14 +3,21 @@
 Formerly `PROFITABILITY_ANALYSIS_JUNE_2026.md`.
 
 **Original analysis updated:** 2026-07-20
-**Repo snapshot rechecked:** 2026-12-01, `origin/main` at `ba9231e9bfaf115d214c5ad19a9207c9eeabd4a8`. Prior rechecks: 2026-11-29 at `543970e`; 2026-09-21 at `120d789`; 2026-09-15 at `5bb13af`; 2026-09-11 at `d603c16` (PR #149); 2026-08-21 at `13b6563` / `de8eaf8` (PR #143); 2026-08-08 at `24321e8`.
+**Repo snapshot rechecked:** 2026-12-01, `origin/main` at `ba9231e9bfaf115d214c5ad19a9207c9eeabd4a8`. Later the same day, `origin/main` at `41ee52cc8ed3e5274ca9b8e11e38c2aa5154d45f` (addendum below). Prior rechecks: 2026-11-29 at `543970e`; 2026-09-21 at `120d789`; 2026-09-15 at `5bb13af`; 2026-09-11 at `d603c16` (PR #149); 2026-08-21 at `13b6563` / `de8eaf8` (PR #143); 2026-08-08 at `24321e8`.
 
-Dated sections below stay historical snapshots of the commit named in that section. The 2026-12-01 note is the current redeem-scoring status. The 2026-11-29 notes remain the status of `543970e`.
+Dated sections below stay historical snapshots of the commit named in that section. The 2026-12-01 note at `ba9231e` is that commit's redeem-scoring status, and redeem scoring is unchanged on `41ee52cc`. The addendum under it is the open-row recheck on `41ee52cc`. The 2026-11-29 notes remain the status of `543970e`.
 
 ## 2026-12-01 status (repo facts at `ba9231e`)
 
 - **[verified repo fact]** PR #180 (`46265d5`) books an explicit zero `usdc_size` redeem as a realized loss in `tracker.py::_redeem_payout`. The lot is consumed. A redeem with no payout field still falls back to $1 per share. Shares that expire with no redeem row stay on `worthless_expiry_uncertainty_usdc` and are not a loss. A window with no closed cycle reports `trade_count == 0`.
 - **[verified repo fact]** `main.py::run_bot` still raises `ConfigError` when `config.mode == "live"`. The 2026-11-29 note that the open-row recheck runs before a simulated paper SELL still describes this commit.
+- **[inference]** None of the above is a profitability result or a legal clearance.
+
+## 2026-12-01 addendum (repo facts at `41ee52cc`)
+
+The section above stays a snapshot of `ba9231e`. On that commit the open-row recheck ran only before a simulated paper SELL, so that sentence is left as written.
+
+- **[verified repo fact]** PR #183 (`19273087`) removed the paper gate. `copier.py::_exit_position_locked` calls `portfolio.is_position_open` before the SELL in every mode. A row that is not open is logged, and the function returns without placing an order. `portfolio.get_position` still returns closed rows. `main.py::run_bot` still raises `ConfigError` when `config.mode == "live"`.
 - **[inference]** None of the above is a profitability result or a legal clearance.
 
 ## 2026-11-29 status (repo facts at `543970e`)
