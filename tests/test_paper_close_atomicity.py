@@ -206,6 +206,69 @@ class TestPaperExitSubmitsOneSell:
         assert [row[0] for row in await cursor.fetchall()] == [filled_shares, remainder]
 
 
+class TestLiveExitSubmitsOneSell:
+    """The open-row recheck is not paper-only. A live sweep that resumes after a
+    tick has closed the row must not submit a second SELL (issue #179). The
+    CLOB here is a fake: it records the order and reports a full fill. This
+    does not start live trading."""
+
+    @pytest.fixture
+    async def portfolio(self, tmp_path):
+        pm = PortfolioManager(db_path=str(tmp_path / "live_close.db"))
+        await pm.init()
+        yield pm
+        await pm.close()
+
+    async def test_overlapping_sweep_and_tick_place_one_live_sell(self, portfolio):
+        """Same overlap as the paper test, with mode live and a fake CLOB fill."""
+        config = AppConfig(mode="live", bankroll=10_000)
+        gamma = AsyncMock()
+        gamma.get_market_fee_rate = AsyncMock(return_value=None)
+        risk = RiskManager(config=RiskConfig(), bankroll=config.bankroll)
+        copier = CopyTrader(risk, portfolio, ClobClient(config), gamma, config)
+        pos = await risk.build_position(
+            position_id="live-1",
+            market_id="mkt-a",
+            token_id="tok-a",
+            trader_address="0xtrader",
+            entry_price=0.50,
+            size_shares=100.0,
+        )
+        await portfolio.open_position(pos, mode="live")
+        await copier.rehydrate_position_cache()
+
+        sells: list = []
+
+        async def place_order_with_timeout(order, *args, **kwargs):
+            sells.append(order)
+            shares = order.size_usdc / order.price
+            return {"filled_size": shares, "avg_price": order.price}
+
+        copier.clob.place_order_with_timeout = place_order_with_timeout
+        exit_price = pos.sl_price
+        quote_started = asyncio.Event()
+        release_quote = asyncio.Event()
+
+        async def get_market_price(_token_id: str) -> float:
+            quote_started.set()
+            await release_quote.wait()
+            return exit_price
+
+        copier.gamma.get_market_price = get_market_price
+        sweep = asyncio.create_task(copier.check_all_exits())
+        await quote_started.wait()
+
+        await copier.handle_price_tick(PriceTick(token_id=pos.token_id, price=exit_price))
+        assert len(sells) == 1
+
+        release_quote.set()
+        await sweep
+
+        assert len(sells) == 1
+        assert await portfolio.position_count() == 0
+        assert (await portfolio.realized_pnl_report())["disposals"] == 1
+
+
 class TestCloseTransactionIsolation:
     """The position update and its tax-lot insert commit together. A second
     connection may see the original open row or the closed row plus its
