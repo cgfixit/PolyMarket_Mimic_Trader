@@ -230,10 +230,14 @@ class TraderScorer:
     def __init__(self, config: TrackerConfig):
         self.cfg = config
 
-    def score(self, stats: TraderStats) -> Optional[ScoredTrader]:
+    def score(self, stats: TraderStats, *, as_of: float | None = None) -> Optional[ScoredTrader]:
         """
         Compute composite score for a trader. Returns None if the trader
         fails minimum eligibility thresholds.
+
+        ``as_of`` pins recency to a Unix timestamp. Production leaves it unset
+        and uses the wall clock. Replay passes the training cutoff so a later
+        run of the same fixture does not change the rank.
         """
         if not self._is_eligible(stats):
             return None
@@ -241,7 +245,7 @@ class TraderScorer:
         # H14: cap Sharpe to prevent outliers; shrink for small samples.
         sharpe = self._capped_sharpe(stats)
         consistency = stats.win_rate * math.log(stats.trade_count + 1)
-        recency = self._recency_weight(stats.last_trade_time)
+        recency = self._recency_weight(stats.last_trade_time, as_of=as_of)
 
         # H14: weighted sum instead of multiplication to prevent single extreme
         # component from dominating. Weights: sharpe (40%) + consistency (35%) + recency (25%).
@@ -255,14 +259,14 @@ class TraderScorer:
             recency_weight=recency,
         )
 
-    def score_many(self, all_stats: List[TraderStats]) -> List[ScoredTrader]:
+    def score_many(self, all_stats: List[TraderStats], *, as_of: float | None = None) -> List[ScoredTrader]:
         """
         Score and rank a list of traders. Returns top N by score,
         descending, with rank assigned (1 = best).
         """
         scored = []
         for s in all_stats:
-            result = self.score(s)
+            result = self.score(s, as_of=as_of)
             if result is not None:
                 scored.append(result)
 
@@ -317,15 +321,19 @@ class TraderScorer:
         # Cap at maximum to prevent one extreme component from dominating
         return min(sharpe, self.cfg.sharpe_cap)
 
-    def _recency_weight(self, last_trade_time: float) -> float:
+    def _recency_weight(self, last_trade_time: float, *, as_of: float | None = None) -> float:
         """
         Exponential decay: weight = exp(−λ × days_since_last_trade)
         λ = ln(2) / half_life_days  →  weight halves every half_life_days.
+
+        ``as_of`` replaces the wall clock for replay. An unset value keeps
+        production scoring on time.time().
         """
         if last_trade_time <= 0:
             return 0.0
 
-        days_inactive = (time.time() - last_trade_time) / 86_400.0
+        now = time.time() if as_of is None else as_of
+        days_inactive = (now - last_trade_time) / 86_400.0
         days_inactive = max(days_inactive, 0.0)  # Guard against clock skew
 
         lambda_decay = math.log(2) / self.cfg.half_life_days
