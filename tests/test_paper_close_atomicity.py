@@ -10,6 +10,7 @@ disposals.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ import pytest
 from polymarket_copier.api.clob_client import ClobClient
 from polymarket_copier.config import AppConfig
 from polymarket_copier.core.copier import CopyTrader
-from polymarket_copier.core.monitor import PriceTick, TradeEvent, TradeType
+from polymarket_copier.core.monitor import PriceTick, TradeEvent, TradeMonitor, TradeType
 from polymarket_copier.core.portfolio import PortfolioManager
 from polymarket_copier.core.risk_manager import ExitReason, RiskConfig, RiskManager
 from polymarket_copier.models.types import Market
@@ -97,11 +98,11 @@ class TestPaperExitSubmitsOneSell:
         risk = RiskManager(config=RiskConfig(), bankroll=config.bankroll)
         return CopyTrader(risk, portfolio, ClobClient(config), gamma, config)
 
-    async def _open(self, copier: CopyTrader):
+    async def _open(self, copier: CopyTrader, wallet: str = "0xwhale"):
         await copier.handle_trade_event(
             TradeEvent(
-                event_id="e-open",
-                wallet_address="0xwhale",
+                event_id=f"e-open-{wallet}",
+                wallet_address=wallet,
                 market_id="mkt-a",
                 token_id="tok-a",
                 outcome_label="Yes",
@@ -113,8 +114,8 @@ class TestPaperExitSubmitsOneSell:
             )
         )
         positions = await copier.portfolio.get_open_positions()
-        assert len(positions) == 1
-        return positions[0]
+        (position,) = [pos for pos in positions if pos.trader_address == wallet]
+        return position
 
     def _count_sells(self, copier: CopyTrader) -> list:
         sells: list = []
@@ -127,6 +128,77 @@ class TestPaperExitSubmitsOneSell:
 
         copier.clob.place_order = _place
         return sells
+
+    async def test_missing_ws_price_keeps_paper_position_open(self, copier):
+        pos = await self._open(copier)
+        monitor = TradeMonitor(["0xwhale"], on_trade=copier.handle_trade_event, on_price=copier.handle_price_tick)
+        monitor.subscribe_token(pos.token_id)
+
+        await monitor._handle_ws_message(json.dumps({"event_type": "last_trade_price", "asset_id": pos.token_id}))
+
+        assert await copier.portfolio.is_position_open(pos.position_id)
+
+    async def test_ws_keeps_price_coverage_until_last_shared_token_position_closes(self, copier):
+        monitor = TradeMonitor(["0xwhale"], on_trade=copier.handle_trade_event, on_price=copier.handle_price_tick)
+        copier.monitor = monitor
+        first = await self._open(copier)
+        second = await self._open(copier, "0xsibling")
+        await copier.handle_trade_event(
+            TradeEvent(
+                event_id="e-sell-whale",
+                wallet_address=first.trader_address,
+                market_id=first.market_id,
+                token_id=first.token_id,
+                outcome_label="Yes",
+                trade_type=TradeType.SELL,
+                price=0.50,
+                size_usdc=100.0,
+                timestamp=time.time(),
+                transaction_hash="0xsell",
+            )
+        )
+        assert not await copier.portfolio.is_position_open(first.position_id)
+        assert await copier.portfolio.is_position_open(second.position_id)
+
+        await monitor._handle_ws_message(
+            json.dumps({"event_type": "last_trade_price", "asset_id": second.token_id, "price": "0.90"})
+        )
+
+        assert not await copier.portfolio.is_position_open(second.position_id)
+        assert second.token_id not in monitor._subscribed_tokens
+
+    @pytest.mark.parametrize("fail_at", ["insert", "commit"])
+    async def test_failed_paper_entry_does_not_keep_token_routed(self, copier, monkeypatch, fail_at):
+        monitor = TradeMonitor(["0xwhale"], on_trade=copier.handle_trade_event, on_price=copier.handle_price_tick)
+        copier.monitor = monitor
+        first = await self._open(copier)
+        portfolio = copier.portfolio
+        exposure = copier.risk.market_exposure(first.market_id)
+        db = portfolio._db
+        assert db is not None
+
+        async def reject_commit():
+            raise sqlite3.OperationalError("paper entry rejected")
+
+        with monkeypatch.context() as patch:
+            if fail_at == "insert":
+                await db.execute(
+                    "CREATE TRIGGER reject_sibling BEFORE INSERT ON positions WHEN NEW.trader_address = '0xsibling' "
+                    "BEGIN SELECT RAISE(ABORT, 'paper entry rejected'); END"
+                )
+            else:
+                patch.setattr(db, "commit", reject_commit)
+            with pytest.raises(sqlite3.Error, match="paper entry rejected"):
+                await self._open(copier, "0xsibling")
+
+        assert await portfolio.position_count() == 1
+        assert copier.risk.market_exposure(first.market_id) == pytest.approx(exposure)
+
+        await monitor._handle_ws_message(
+            json.dumps({"event_type": "last_trade_price", "asset_id": first.token_id, "price": "0.90"})
+        )
+        assert await portfolio.position_count() == 0
+        assert first.token_id not in monitor._subscribed_tokens
 
     async def test_overlapping_sweep_and_tick_place_one_paper_sell(self, copier):
         """A sweep that already loaded the open row, then waits on a quote, must

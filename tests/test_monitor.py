@@ -254,6 +254,19 @@ class TestTradeMonitor:
         assert isinstance(ticks[0], PriceTick)
         assert ticks[0].price == 0.55
 
+    async def test_ws_invalid_prices_do_not_hide_explicit_zero(self):
+        ticks = []
+
+        async def on_price(tick):
+            ticks.append((tick.token_id, tick.price))
+
+        monitor = TradeMonitor(["0xabc"], on_trade=_noop_trade, on_price=on_price)
+        monitor.subscribe_token("tok-a")
+        updates = [{"asset_id": "tok-a"}]
+        updates.extend({"asset_id": "tok-a", "price": price} for price in (None, False, True, "bad", "NaN", 10**400, 0))
+        await monitor._handle_ws_message(json.dumps({"event_type": "price_change", "price_changes": updates}))
+        assert ticks == [("tok-a", 0.0)]
+
     @pytest.mark.asyncio
     async def test_handle_ws_message_ignores_unsubscribed(self):
         ticks = []
