@@ -10,7 +10,7 @@ Leaderboard rank is a candidate filter. It is not a measurement of delayed copy-
 
 ## Real-Money Status
 
-Paper mode is the only runtime this build will start. `polymarket_copier/main.py::run_bot` raises `ConfigError` when `config.mode == "live"`, before it creates an order session (`tests/test_main.py::test_live_mode_refuses_unsupported_clob_v1`). Do not fund a wallet or configure live credentials to check that.
+Paper mode is the only supported runtime. This build uses Polymarket CLOB V1 orders, which the production CLOB no longer accepts. `polymarket_copier/main.py::run_bot` fails closed for live mode before creating an order session (`tests/test_main.py::test_live_mode_refuses_unsupported_clob_v1`). Leave wallets unfunded and live credentials unset for this build.
 
 Order retries are not a blanket "never retry." The matrix is in `CLAUDE.md` (Money math) and `INVARIANTS.md` section 3: an entry FOK/FAK order is never retried, a resting GTC/GTD order may retry once for the confirmed-unfilled remainder after cancel-confirm, and an exit may be attempted up to 3 times. The database row closes only after a confirmed non-zero fill.
 
