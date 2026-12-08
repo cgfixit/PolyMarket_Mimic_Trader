@@ -7,6 +7,14 @@ Formerly `PROFITABILITY_ANALYSIS_JUNE_2026.md`.
 
 Dated sections below stay historical snapshots of the commit named in that section. The 2026-12-01 note at `ba9231e` is that commit's redeem-scoring status, and redeem scoring is unchanged on `41ee52cc`. The addendum under it is the open-row recheck on `41ee52cc`. The 2026-11-29 notes remain the status of `543970e`.
 
+## 2026-12-08 API and venue recheck
+
+- **[verified external fact]** Polymarket's migration guide dates Data API v1 retirement to November 2, 2026. The public legacy leaderboard returned HTTP 410 on December 8. The production CLOB still requires V2 orders, and Polymarket lists unified `polymarket-client` as its official Python SDK. [Data API migration](https://docs.polymarket.com/migrate/data-api-v1-to-v2), [CLOB V2 migration](https://docs.polymarket.com/v2-migration), [Python SDK](https://docs.polymarket.com/getting-started/python).
+- **[verified repo fact]** The paper runtime already reads v2. The read adapters returned a v2 monthly leaderboard row and matching wallet activity, and Gamma returned the exact sampled active condition. Held-out replay still accepts recorded v1 inputs. Startup still refuses live mode before an order session.
+- **[verified external fact]** The international terms restrict U.S. persons, and the geoblock reference lists U.S. access as close-only. Polymarket US (QCX LLC) is a separate CFTC-designated venue. [International terms](https://polymarket.com/tos), [geographic restrictions](https://docs.polymarket.com/api-reference/geoblock), [CFTC designated markets](https://www.cftc.gov/IndustryOversight/IndustryFilings/TradingOrganizations?Show_All=1&col=Status&dir=DESC).
+- **[inference]** The read-path checks establish API compatibility for the sampled requests. They do not measure copy-trade expectancy.
+- **[open question]** A venue- and contract-specific legal review is still required for real-money use. See the [assumption ledger](docs/POLYMARKET_API_AND_VENUE_RECHECK_2026-12-08.md).
+
 ## 2026-12-01 status (repo facts at `ba9231e`)
 
 - **[verified repo fact]** PR #180 (`46265d5`) books an explicit zero `usdc_size` redeem as a realized loss in `tracker.py::_redeem_payout`. The lot is consumed. A redeem with no payout field still falls back to $1 per share. Shares that expire with no redeem row stay on `worthless_expiry_uncertainty_usdc` and are not a loss. A window with no closed cycle reports `trade_count == 0`.
