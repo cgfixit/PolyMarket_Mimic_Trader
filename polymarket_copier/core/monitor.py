@@ -454,9 +454,12 @@ class TradeMonitor:
                 asset_id = update.get("asset_id", "")
                 if asset_id not in self._subscribed_tokens:
                     continue
+                raw_price = update.get("price")
+                if raw_price is None or isinstance(raw_price, bool):
+                    continue
                 try:
-                    price = float(update.get("price", 0))
-                except (TypeError, ValueError):
+                    price = float(raw_price)
+                except (TypeError, ValueError, OverflowError):
                     continue
 
                 if not (0.0 <= price <= 1.0):

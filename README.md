@@ -74,7 +74,7 @@ Position sizes default to a flat 50% of source size (`size_multiplier`), capped 
 
 ### WebSocket + REST Hybrid Monitor
 
-- **WebSocket** feeds real-time prices for positions we hold (sub-second latency for exits)
+- **WebSocket** feeds prices for open positions. The monitor keeps routing prices for a shared token while any position remains open. Messages with missing or malformed prices are ignored, while an explicit zero is a price.
 - **REST polling** detects new trades from tracked wallets (the WS API doesn't filter by wallet)
 - Shared `aiohttp.ClientSession` with keep-alive serves Gamma and tracker REST calls; the CLOB adapter owns its SDK client
 

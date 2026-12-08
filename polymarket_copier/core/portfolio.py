@@ -137,27 +137,31 @@ class PortfolioManager:
         """Insert a new open position row into the positions table and commit."""
         db = self._require_db()
         async with self._write_lock:
-            await db.execute(
-                """INSERT INTO positions
-                   (position_id, market_id, token_id, trader_address, entry_price,
-                    tp_price, sl_price, peak_price, size_shares, entry_time, resolve_time, status, mode)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
-                (
-                    pos.position_id,
-                    pos.market_id,
-                    pos.token_id,
-                    pos.trader_address,
-                    pos.entry_price,
-                    pos.tp_price,
-                    pos.sl_price,
-                    pos.peak_price,
-                    pos.size_shares,
-                    pos.entry_time,
-                    pos.resolve_time,
-                    mode,
-                ),
-            )
-            await db.commit()
+            try:
+                await db.execute(
+                    """INSERT INTO positions
+                       (position_id, market_id, token_id, trader_address, entry_price,
+                        tp_price, sl_price, peak_price, size_shares, entry_time, resolve_time, status, mode)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
+                    (
+                        pos.position_id,
+                        pos.market_id,
+                        pos.token_id,
+                        pos.trader_address,
+                        pos.entry_price,
+                        pos.tp_price,
+                        pos.sl_price,
+                        pos.peak_price,
+                        pos.size_shares,
+                        pos.entry_time,
+                        pos.resolve_time,
+                        mode,
+                    ),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
         logger.info("Position opened in DB: %s (mode=%s)", pos.position_id, mode)
 
     async def close_position(

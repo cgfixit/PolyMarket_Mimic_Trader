@@ -152,6 +152,8 @@ class CopyTrader:
                 )
             if not bucket:
                 del self._pos_cache[pos.token_id]
+                if self.monitor:
+                    self.monitor.unsubscribe_token(pos.token_id)
 
     def _update_pos_size_in_cache(self, pos: Position) -> None:
         """Keep the warm cache aligned after a partially filled exit."""
@@ -674,6 +676,7 @@ class CopyTrader:
                 unfilled_fraction = (size_shares - filled_shares) / size_shares
                 release_value = registered_notional * unfilled_fraction
                 await self.risk.release_exposure(pos.market_id, release_value, pos.trader_address)
+                registered_notional -= release_value
                 metrics.EXPOSURE_RELEASED.labels(cause="partial_fill_remainder").inc()
                 pos.size_shares = filled_shares
                 logger.info(
@@ -701,7 +704,13 @@ class CopyTrader:
                 decision_latency,
             )
 
-            await self.portfolio.open_position(pos, mode=self.config.mode)
+            try:
+                await self.portfolio.open_position(pos, mode=self.config.mode)
+            except Exception:
+                if self.config.mode == "paper":
+                    self._remove_pos_from_cache(pos)
+                    await self.risk.release_exposure(pos.market_id, registered_notional, pos.trader_address)
+                raise
             metrics.POSITIONS_OPENED.inc()
         finally:
             # H12: always decrement — whether the order succeeded, any early return
@@ -998,9 +1007,6 @@ class CopyTrader:
         self._peak_dirty.pop(pos.position_id, None)
 
         await self.risk.record_exit(closed_pos, avg_fill_price, reason)
-
-        if self.monitor:
-            self.monitor.unsubscribe_token(pos.token_id)
 
         # M16: count the exit and record its PnL distribution AFTER the race-guard
         # return above, so a double-trigger (WS tick vs poll sweep vs SOURCE_EXIT)

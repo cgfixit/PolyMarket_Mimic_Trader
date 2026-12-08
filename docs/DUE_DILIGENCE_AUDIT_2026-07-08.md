@@ -142,6 +142,8 @@ DD-03, DD-04, DD-05, DD-09, DD-10, and DD-14 were not re-audited in this pass. P
 
 ### DD-05. WS price message without a `price` field emits a 0.0 tick → stop-loss cascade
 
+**2026-12-08 correction.** The monitor now skips missing, malformed, and out-of-range prices. An explicit zero still emits a tick. Regression coverage drives the real paper callback and checks the position stays open when the price is missing. The observations below describe the July snapshot.
+
 - **Claim** (`monitor.py::TradeMonitor._handle_ws_message` guards: out-of-range prices are
   logged and ignored; the api-drift posture elsewhere in the repo is fail-closed).
 - **Reality:** `float(event.get("price", 0))` supplies its own sentinel `0` for a **missing**
