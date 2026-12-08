@@ -904,7 +904,18 @@ def _compute_trader_stats(
             uncertainty += lot["shares"] * lot["unit_cost"]
         _emit_closed_cycle(state, market_id, trade_records, realized)
 
-    accounting = dict(
+    # Only completed cycles count as samples. Open and unmatched inventory
+    # still contributes to the separate accounting fields.
+    count = len(trade_records)
+    wins = sum(1 for t in trade_records if t.is_win)
+    return TraderStats(
+        address=address,
+        pseudonym=pseudonym,
+        total_pnl=total_pnl,
+        trade_count=count,
+        win_rate=wins / count if count else 0.0,
+        pnl_per_trade=[t.pnl for t in trade_records],
+        last_trade_time=last_trade_ts,
         realized_cost_usdc=realized["cost"],
         realized_proceeds_usdc=realized["proceeds"],
         unpaired_sell_shares=unpaired_sell_shares,
@@ -912,31 +923,6 @@ def _compute_trader_stats(
         income_usdc=income_usdc,
         worthless_expiry_uncertainty_usdc=uncertainty,
         open_shares=open_shares,
-    )
-    if not trade_records:
-        # No flat-to-flat cycle. len(activity) counted still-open buys and
-        # redeems whose buys fell outside the fetch as if they were samples.
-        return TraderStats(
-            address=address,
-            pseudonym=pseudonym,
-            total_pnl=total_pnl,
-            trade_count=0,
-            win_rate=0.0,
-            pnl_per_trade=[],
-            last_trade_time=last_trade_ts,
-            **accounting,
-        )
-
-    wins = sum(1 for t in trade_records if t.is_win)
-    return TraderStats(
-        address=address,
-        pseudonym=pseudonym,
-        total_pnl=total_pnl,
-        trade_count=len(trade_records),
-        win_rate=wins / len(trade_records),
-        pnl_per_trade=[t.pnl for t in trade_records],
-        last_trade_time=last_trade_ts,
-        **accounting,
     )
 
 
