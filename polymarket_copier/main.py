@@ -296,14 +296,18 @@ async def run_bot(config_path: Optional[str] = None, mode: Optional[Literal["pap
                     logger.warning("Trader refresh unavailable: %s", exc)
                     new_traders = []
                 if new_traders:
-                    await monitor.set_wallets([t.stats.address for t in new_traders])
-                    copier.update_tracker_win_rates({t.stats.address: t.stats.win_rate for t in new_traders})
-                    copier.update_tracker_mean_pnl({t.stats.address: t.stats.mean_pnl for t in new_traders})
+                    # H13: a wallet demoted earlier is absent from the prior maps,
+                    # so the scan below will not name it again. Drop it here or
+                    # the refresh puts it back on the monitor.
+                    active = [t for t in new_traders if not copier.is_demoted(t.stats.address)]
+                    await monitor.set_wallets([t.stats.address for t in active])
+                    copier.update_tracker_win_rates({t.stats.address: t.stats.win_rate for t in active})
+                    copier.update_tracker_mean_pnl({t.stats.address: t.stats.mean_pnl for t in active})
                     _update_tracker_metrics(tracker)
                     logger.info("Rebalanced: now tracking %d wallets", len(monitor._wallets))
             demoted = await copier.check_trader_demotion()
             if demoted:
-                remaining = [w for w in monitor._wallets if w not in set(demoted)]
+                remaining = [w for w in monitor._wallets if not copier.is_demoted(w)]
                 await monitor.set_wallets(remaining)
                 logger.info("Demoted %d traders, now tracking %d", len(demoted), len(remaining))
 
