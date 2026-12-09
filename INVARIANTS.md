@@ -141,11 +141,23 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
 - ~~**DD-08**~~ **FIXED** (commit `5c13152`) — subscription changes wake the heartbeat task
   and are pushed without waiting for inbound traffic. Pinned by
   `test_ws_heartbeat_pushes_subscription_update`.
-- ~~**DD-09**~~ **FIXED** (commit `3e186b1`, PR #191) — `CopyTrader.is_demoted` skips a
+- ~~**DD-09**~~ **FIXED** (commit `78092a1`, PR #191) — `CopyTrader.is_demoted` skips a
   new BUY in flat-size and Kelly mode. `rebalance_loop` drops demoted wallets before
   `set_wallets` on refresh and after the Wilson scan. The set is memory for this
-  process. There is no reinstatement. A source SELL and take-profit still close an
-  open lot. Pinned by `tests/test_demotion.py`.
+  process. There is no reinstatement. After `rebalance_loop` removes the wallet with
+  `monitor.set_wallets`, a poll cycle that starts after that call does not fetch it
+  (`TradeMonitor._poll_all_wallets` copies `_wallets`), so the running bot does not
+  deliver a later source SELL. `CopyTrader.handle_trade_event` still mirrors a SELL
+  as `ExitReason.SOURCE_EXIT` when that method is called directly and
+  `mirror_source_exits` is enabled; the demotion check runs only on the BUY path.
+  In the running bot, an open lot closes only when `RiskManager.evaluate`
+  (`copier.py::handle_price_tick` or `copier.py::check_all_exits`) returns
+  `DAILY_LOSS_LIMIT`, `MARKET_RESOLVING` (only if `resolve_time` is set and
+  `0 < hours_to_resolve < resolution_blackout_hours`), `TAKE_PROFIT`, `STOP_LOSS`,
+  `TRAILING_STOP` (only after a high above entry), or `TIME_EXIT` (only when
+  elapsed time is at least `time_exit_hours`, the move is under
+  `time_exit_min_range_move`, and `pnl_at(current_price) <= 0`). Pinned by
+  `tests/test_demotion.py`.
 - **DD-10** Live fill reconciliation degrades to "assume full fill at quoted price" when the
   venue response lacks fill fields.
 - ~~**DD-11**~~ **FIXED** (commit `543970e`, PR #176) — `close_position` holds
