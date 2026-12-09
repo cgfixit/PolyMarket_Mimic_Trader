@@ -71,7 +71,10 @@ class CopyTrader:
         # `AND status='open'` guard in close_position() is the belt; this is the
         # suspenders — it stops us placing two live SELL orders for one position.
         self._exit_locks: dict[str, asyncio.Lock] = {}
-        # H13: tracks demoted traders so Kelly sizing stops using them.
+        # H13: normalized wallets demoted for this process. Kelly priors drop
+        # them, new entries skip them, and a tracker refresh must not put them
+        # back on the monitor. The set is not persisted and nothing clears it.
+        # Open lots still exit on price and on a source SELL.
         self._demoted_traders: set[str] = set()
         # H11: in-memory position cache keyed by token_id.  Avoids per-tick SQLite
         # reads on the TP/SL evaluation hot path.  Rehydrated at startup via
@@ -114,6 +117,14 @@ class CopyTrader:
             normalize_address(k): v for k, v in rois.items() if normalize_address(k) not in self._demoted_traders
         }
         self._tracker_updated_at = time.time()  # M4: stamp for prior-decay
+
+    def is_demoted(self, address: str) -> bool:
+        """True when this process has demoted the wallet.
+
+        Members of ``_demoted_traders`` are normalized. Demotion lasts until
+        the process exits. There is no reinstatement.
+        """
+        return normalize_address(address) in self._demoted_traders
 
     async def rehydrate_position_cache(self, open_positions: list[Position] | None = None) -> None:
         """Load all open DB positions into the in-memory cache (H11).
@@ -274,6 +285,13 @@ class CopyTrader:
                 await self._handle_source_exit(event)
             else:
                 logger.debug("Skipping non-BUY trade")
+            return
+
+        # H13: demotion blocks a new copy in every sizing mode. A source SELL
+        # already returned above, so an open lot can still be mirrored out.
+        if self.is_demoted(event.wallet_address):
+            logger.info("Skip: trader %s is demoted", event.wallet_address[:10])
+            record_skip("trader_demoted")
             return
 
         # 2a. Portfolio circuit breakers (daily-loss limit, post-loss cooldown).
@@ -1116,7 +1134,7 @@ class CopyTrader:
             wilson_upper = centre + margin
             if wilson_upper < min_win_rate:
                 demoted.append(addr)
-                self._demoted_traders.add(addr)
+                self._demoted_traders.add(normalize_address(addr))
                 logger.warning(
                     "Demoting trader %s: Wilson upper=%.3f < min_win_rate=%.3f (n=%d)",
                     addr[:10],
