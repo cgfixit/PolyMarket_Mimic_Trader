@@ -70,7 +70,8 @@ Startup (`polymarket_copier/main.py::run_bot`) launches **six** concurrent loops
 in `supervise()` (restart with backoff, max 10): `monitor.run`, `rebalance_loop`,
 `exit_check_loop`, `metrics_loop`; plus unsupervised `heartbeat_watchdog` and `shutdown_watcher`.
 `rebalance_loop` wakes hourly (bankroll resync + trader demotion) but only refreshes the trader
-list when the tracker's rebalance interval has elapsed. `exit_check_loop` is the poll-based
+list when the tracker's rebalance interval has elapsed. That refresh drops wallets already in
+`_demoted_traders`, and a new BUY from a demoted wallet is skipped (PR #191, `CopyTrader.is_demoted`). `exit_check_loop` is the poll-based
 TP/SL fallback that speeds up when the WebSocket is down.
 
 | Module | Path | Role |

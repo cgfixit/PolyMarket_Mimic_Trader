@@ -188,7 +188,7 @@ The bot enforces multiple layers of protection:
 6. **Daily loss circuit breaker** — blocks entries and liquidates all open positions after 3% daily loss; resets at UTC midnight
 7. **Resolution blackout** — never enters a market resolving within 24h, and exits an open copy that moves inside that window (`ExitReason.MARKET_RESOLVING`)
 8. **Pre-trade depth check** — a non-paper BUY checks ask-side book depth (`clob_client.py::place_order`). This build never reaches that call, because live mode is refused before an order session.
-9. **Portfolio drawdown stop** — halts new entries when equity falls 8% below its peak (persists across the daily reset); trader demotion is a separate Wilson win-rate bound check
+9. **Portfolio drawdown stop** — halts new entries when equity falls 8% below its peak (persists across the daily reset). Trader demotion is a separate Wilson win-rate check. PR #191 (`3e186b1`, `CopyTrader.is_demoted`) skips a new BUY from a demoted wallet in flat-size and Kelly mode, and a tracker refresh does not put that wallet back on the monitor. The set lasts until the process exits. There is no reinstatement. An open lot can still close.
 10. **Cooldown** — pauses new entries after 3 consecutive stop-loss or trailing-stop losses. A source exit or time exit does not advance that streak. A close with no reason counts. Any win resets it (`risk_manager.py::_update_cooldown`).
 11. **Staleness gate** — skips trades older than 12s at detection
 12. **Fail-closed gating** — resolves the activity condition ID with Gamma’s `/markets?condition_ids=…` filter. Missing or ambiguous metadata, unverified outcome tokens, or an unavailable price skip the copy
@@ -227,6 +227,8 @@ The test suite includes:
 - **Integration tests** for the full `TradeMonitor → CopyTrader` callback chain
 - **Chaos tests** — network errors, API 429/500s, malformed data, concurrent exits, WS death + recovery
 - All tests run offline with mocked API responses
+
+PR #192 (`12338a4`) puts the shared paper graph in `tests/conftest.py` as `paper_wired` (constructor wallet `0xWHALE`, one SQLite file per test under `tmp_path`). The sequential duplicate-poll case is only `tests/test_integration.py::test_duplicate_poll_does_not_double_open`. The concurrent `asyncio.gather` poll cases stay in the chaos file. `eastern_host` is the US Eastern `TZ` fixture for the Gamma resolve-time tests and `tests/test_timestamps.py`. `sample_leaderboard_entry` is not a fixture. The `integration` marker is declared and applied to no test, so `pytest -m "not integration"` still runs `tests/test_integration.py`.
 
 ### Held-Out Replay (R1 First Slice)
 
@@ -308,7 +310,7 @@ Structured JSON log events are emitted on the `data` logger channel for downstre
 - `position_opened`, `position_closed` — entry/exit with price, size, PnL
 - `copy_skipped` — every skipped copy with a stable reason code and comparable source age/decision timing
 - `circuit_breaker_tripped` — daily loss limit hit
-- `trader_demoted` — trader excluded from Kelly priors when the Wilson upper bound on copy win-rate falls below the configured minimum; tracker refresh can still re-add it to active tracking (DD-09)
+- `trader_demoted` — Wilson upper bound on copy win-rate fell below the configured minimum. The wallet leaves the Kelly priors and the monitor. A later BUY is skipped with reason `trader_demoted`. Demotion is not stored and is not reversed (PR #191, `CopyTrader.is_demoted`)
 
 For a paper-run decision summary, use the stdlib-only report against one or more JSON log files:
 

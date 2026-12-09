@@ -129,8 +129,11 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
 - **DD-04** `min_reward_risk` floor violated for entries ≳ 0.97 (post-cap TP clamp). The
   invariant test deliberately covers only [0.05, 0.95]; do not widen `max_entry_price`
   without fixing this.
-- **DD-05** WS message with a missing `price` field emits a 0.0 tick (would stop-loss every
-  position on that token).
+- ~~**DD-05**~~ **FIXED** (commit `ff9761c`, PR #190) — a WS update with a missing,
+  boolean, unparseable, or out-of-range price is ignored. An explicit numeric zero
+  still emits a tick. Pinned by
+  `tests/test_paper_close_atomicity.py::test_missing_ws_price_keeps_paper_position_open`
+  and `tests/test_monitor.py::test_ws_invalid_prices_do_not_hide_explicit_zero`.
 - ~~**DD-06**~~ **FIXED** (commit `f6fb2a0`) — cache eviction matches the stable
   `position_id`, so a DB copy with a different debounced peak still removes the live cache row.
 - ~~**DD-07**~~ **FIXED** (commit `5c13152`) — `monitor.run()` propagates child failures.
@@ -138,8 +141,11 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
 - ~~**DD-08**~~ **FIXED** (commit `5c13152`) — subscription changes wake the heartbeat task
   and are pushed without waiting for inbound traffic. Pinned by
   `test_ws_heartbeat_pushes_subscription_update`.
-- **DD-09** Tracker rebalance re-adds demoted wallets to `TradeMonitor`; `_demoted_traders`
-  filters Kelly priors but does not gate flat-size copies.
+- ~~**DD-09**~~ **FIXED** (commit `3e186b1`, PR #191) — `CopyTrader.is_demoted` skips a
+  new BUY in flat-size and Kelly mode. `rebalance_loop` drops demoted wallets before
+  `set_wallets` on refresh and after the Wilson scan. The set is memory for this
+  process. There is no reinstatement. A source SELL and take-profit still close an
+  open lot. Pinned by `tests/test_demotion.py`.
 - **DD-10** Live fill reconciliation degrades to "assume full fill at quoted price" when the
   venue response lacks fill fields.
 - ~~**DD-11**~~ **FIXED** (commit `543970e`, PR #176) — `close_position` holds

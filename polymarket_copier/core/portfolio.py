@@ -297,8 +297,8 @@ class PortfolioManager:
         """Return whether this id currently has an open row.
 
         ``get_position`` stays the historical lookup and still returns closed
-        rows. Paper exit submission uses this so a stale caller cannot sell a
-        position that has already closed.
+        rows. Every mode checks this before the SELL so a stale caller cannot
+        sell a position that has already closed.
         """
         db = self._require_db()
         cursor = await db.execute(
