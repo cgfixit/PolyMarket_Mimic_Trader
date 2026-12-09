@@ -27,95 +27,19 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from polymarket_copier.api.clob_client import ClobClient
-from polymarket_copier.config import AppConfig
 from polymarket_copier.core.copier import CopyTrader
 from polymarket_copier.core.monitor import TradeMonitor, _WS_RECONNECT_DELAY
-from polymarket_copier.core.portfolio import PortfolioManager
 from polymarket_copier.core.risk_manager import RiskConfig, RiskManager
-from polymarket_copier.models.types import Market
-from tests.conftest import ActivitySession
-
-
-# ─── Fake aiohttp session for the monitor's REST poll path ────────────────────
-
-
-# ─── Fixtures ─────────────────────────────────────────────────────────────────
-
-
-@pytest.fixture
-def config() -> AppConfig:
-    cfg = AppConfig(mode="paper", bankroll=10_000)
-    # These wiring tests use a fixed historical timestamp in BUY_ACTIVITY, so
-    # neutralize the staleness gate — they exercise the monitor->copier dispatch,
-    # not freshness filtering (which has its own dedicated tests).
-    cfg.copy_trading.max_trade_age_seconds = 0
-    return cfg
-
-
-@pytest.fixture
-async def portfolio(tmp_path):
-    pm = PortfolioManager(db_path=str(tmp_path / "integration.db"))
-    await pm.init()
-    yield pm
-    await pm.close()
-
-
-@pytest.fixture
-def gamma():
-    g = AsyncMock()
-    g.get_market = AsyncMock(
-        return_value=Market(
-            condition_id="mkt-a",
-            question="Q?",
-            volume_24h=50_000,
-            active=True,
-            resolve_time=None,
-        )
-    )
-    g.get_market_price = AsyncMock(return_value=0.50)
-    return g
-
-
-@pytest.fixture
-def wired(config, portfolio, gamma):
-    """A fully wired monitor -> copier graph (paper mode)."""
-    risk = RiskManager(config=RiskConfig(), bankroll=config.bankroll)
-    clob = ClobClient(config)
-    copier = CopyTrader(risk, portfolio, clob, gamma, config)
-    monitor = TradeMonitor(
-        tracked_wallets=["0xWHALE"],
-        on_trade=copier.handle_trade_event,  # async def
-        on_price=copier.handle_price_tick,  # async def
-        prime_on_start=False,  # act on the first poll (cold-start guard tested separately)
-    )
-    copier.monitor = monitor
-    return monitor, copier
-
-
-BUY_ACTIVITY = [
-    {
-        "id": "trade-1",
-        "type": "trade",
-        "side": "BUY",
-        "market": "mkt-a",
-        "asset": "tok-a",
-        "price": "0.50",
-        "size": "100",
-        "timestamp": 1_700_000_000,
-    }
-]
-
-
-# ─── Tests ────────────────────────────────────────────────────────────────────
+from tests.conftest import PAPER_BUY_ACTIVITY, ActivitySession
 
 
 class TestMonitorToCopier:
     @pytest.mark.asyncio
-    async def test_detected_buy_opens_position_through_monitor(self, wired):
+    async def test_detected_buy_opens_position_through_monitor(self, paper_wired):
         """Regression guard for the un-awaited-callback bug: a BUY detected by the
         monitor's poll path must actually flow through to an opened position."""
-        monitor, copier = wired
-        session = ActivitySession(BUY_ACTIVITY)
+        monitor, copier = paper_wired
+        session = ActivitySession(PAPER_BUY_ACTIVITY)
 
         # Drive the real monitor dispatch (awaits on_trade internally).
         await monitor._poll_wallet(session, "0xwhale")
@@ -125,10 +49,10 @@ class TestMonitorToCopier:
         )
 
     @pytest.mark.asyncio
-    async def test_duplicate_poll_does_not_double_open(self, wired):
+    async def test_duplicate_poll_does_not_double_open(self, paper_wired):
         """A second poll of the same activity must not re-open (dedup by trade id)."""
-        monitor, copier = wired
-        session = ActivitySession(BUY_ACTIVITY)
+        monitor, copier = paper_wired
+        session = ActivitySession(PAPER_BUY_ACTIVITY)
 
         await monitor._poll_wallet(session, "0xwhale")
         await monitor._poll_wallet(session, "0xwhale")
@@ -136,11 +60,11 @@ class TestMonitorToCopier:
         assert await copier.portfolio.position_count() == 1
 
     @pytest.mark.asyncio
-    async def test_ws_price_tick_triggers_take_profit_exit(self, wired):
+    async def test_ws_price_tick_triggers_take_profit_exit(self, paper_wired):
         """After opening via the monitor, a WS price tick at TP must exit the
         position through the real _handle_ws_message -> on_price path."""
-        monitor, copier = wired
-        session = ActivitySession(BUY_ACTIVITY)
+        monitor, copier = paper_wired
+        session = ActivitySession(PAPER_BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
         assert await copier.portfolio.position_count() == 1
 
@@ -153,9 +77,9 @@ class TestMonitorToCopier:
         )
 
     @pytest.mark.asyncio
-    async def test_ws_tick_below_tp_holds(self, wired):
-        monitor, copier = wired
-        session = ActivitySession(BUY_ACTIVITY)
+    async def test_ws_tick_below_tp_holds(self, paper_wired):
+        monitor, copier = paper_wired
+        session = ActivitySession(PAPER_BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         raw = json.dumps([{"event_type": "price_change", "asset_id": "tok-a", "price": "0.55"}])
@@ -164,11 +88,11 @@ class TestMonitorToCopier:
         assert await copier.portfolio.position_count() == 1
 
     @pytest.mark.asyncio
-    async def test_ws_tick_persists_peak_for_trailing_stop(self, wired):
+    async def test_ws_tick_persists_peak_for_trailing_stop(self, paper_wired):
         """Regression guard for the dead trailing-stop bug: a new high seen on the
         WS feed must be persisted to the DB so the trailing stop can tighten."""
-        monitor, copier = wired
-        session = ActivitySession(BUY_ACTIVITY)
+        monitor, copier = paper_wired
+        session = ActivitySession(PAPER_BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         # 0.68 is a new high but below TP (0.70) — should persist peak, not exit.
@@ -318,14 +242,14 @@ class TestWSDeathAndRecovery:
 
         assert monitor._ws_retry_count == 0, "Retry counter should reset after a clean listen"
 
-    async def test_exit_cadence_logic_uses_fast_interval_when_ws_down(self, config):
+    async def test_exit_cadence_logic_uses_fast_interval_when_ws_down(self, paper_flow_config):
         """The exit_check_loop interval selection: ws_healthy=False → fast interval.
 
         This directly tests the conditional that lives in main.exit_check_loop so any
         change to that logic fails here before it silently degrades exit latency.
         """
-        fast_interval = config.risk_management.exit_poll_fast_seconds
-        normal_interval = config.polling_interval_seconds
+        fast_interval = paper_flow_config.risk_management.exit_poll_fast_seconds
+        normal_interval = paper_flow_config.polling_interval_seconds
 
         monitor = TradeMonitor(
             tracked_wallets=["0xabc"],
@@ -345,17 +269,17 @@ class TestSimultaneousMultiMarketExits:
     """L7: Verify that concurrent position exits are race-free and exposure is fully released."""
 
     @pytest.fixture
-    async def multi_market_setup(self, config, portfolio, gamma):
+    async def multi_market_setup(self, paper_flow_config, paper_flow_portfolio, paper_flow_gamma):
         """Three independent positions in three different markets, each at entry=0.50.
 
         TP for entry=0.50 is 0.50 + (1-0.50)*0.40 = 0.70.
         We set gamma to return 0.75 so all three are above TP and exit on the next
         check_all_exits sweep.
         """
-        gamma.get_market_price = AsyncMock(return_value=0.75)
-        risk = RiskManager(config=RiskConfig(), bankroll=config.bankroll)
-        clob = ClobClient(config)
-        copier = CopyTrader(risk, portfolio, clob, gamma, config)
+        paper_flow_gamma.get_market_price = AsyncMock(return_value=0.75)
+        risk = RiskManager(config=RiskConfig(), bankroll=paper_flow_config.bankroll)
+        clob = ClobClient(paper_flow_config)
+        copier = CopyTrader(risk, paper_flow_portfolio, clob, paper_flow_gamma, paper_flow_config)
 
         for i in range(3):
             pos = await risk.build_position(
@@ -366,7 +290,7 @@ class TestSimultaneousMultiMarketExits:
                 entry_price=0.50,
                 size_shares=10.0,
             )
-            await portfolio.open_position(pos)
+            await paper_flow_portfolio.open_position(pos)
             copier.monitor = MagicMock()
             copier.monitor.unsubscribe_token = MagicMock()
 
@@ -393,7 +317,7 @@ class TestSimultaneousMultiMarketExits:
             "Market exposure was not fully released after simultaneous exits."
         )
 
-    async def test_concurrent_ws_ticks_no_double_close(self, wired):
+    async def test_concurrent_ws_ticks_no_double_close(self, paper_wired):
         """Two concurrent WS ticks at TP price for the same token must close the
         position exactly once — not twice (which would corrupt PnL accounting).
 
@@ -402,8 +326,8 @@ class TestSimultaneousMultiMarketExits:
           2. `AND status='open'` in close_position() SQL — the belt
         This test drives both guards under real concurrency.
         """
-        monitor, copier = wired
-        session = ActivitySession(BUY_ACTIVITY)
+        monitor, copier = paper_wired
+        session = ActivitySession(PAPER_BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
         assert await copier.portfolio.position_count() == 1
 
@@ -419,10 +343,10 @@ class TestSimultaneousMultiMarketExits:
         # Position must be closed (count=0) with no double-exit errors.
         assert await copier.portfolio.position_count() == 0, "Position was not closed despite concurrent TP ticks."
 
-    async def test_concurrent_exits_leave_no_orphaned_exposure(self, wired):
+    async def test_concurrent_exits_leave_no_orphaned_exposure(self, paper_wired):
         """After a concurrent double-tick exit, exposure must be 0 (no phantom allocation)."""
-        monitor, copier = wired
-        session = ActivitySession(BUY_ACTIVITY)
+        monitor, copier = paper_wired
+        session = ActivitySession(PAPER_BUY_ACTIVITY)
         await monitor._poll_wallet(session, "0xwhale")
 
         tp_tick = json.dumps([{"event_type": "price_change", "asset_id": "tok-a", "price": "0.80"}])
