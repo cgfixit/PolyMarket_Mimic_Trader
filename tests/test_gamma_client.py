@@ -182,16 +182,6 @@ class TestResolveTimeIsUtc:
     the MARKET_RESOLVING exit both fired late. Every resolve time must be aware UTC.
     """
 
-    @pytest.fixture
-    def eastern_host(self, monkeypatch):
-        if not hasattr(time, "tzset"):
-            pytest.skip("time.tzset() is unavailable on this platform")
-        monkeypatch.setenv("TZ", "America/New_York")
-        time.tzset()
-        yield
-        monkeypatch.undo()
-        time.tzset()
-
     def test_naive_end_date_is_utc_not_host_local(self, eastern_host):
         expected = datetime(2026, 7, 21, 1, 44, 14, tzinfo=timezone.utc).timestamp()
         result = _parse_resolve_time({"endDate": "2026-07-21T01:44:14"})
