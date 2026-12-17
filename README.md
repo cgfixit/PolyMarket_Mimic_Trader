@@ -198,7 +198,7 @@ The bot enforces multiple layers of protection:
 16. **Cost-adjusted synthetic paper fills** — deterministic full fills apply modeled slippage + taker fee; they do not model live book depth, partial fills, or no-fills
 17. **Single close** — a per-position `asyncio.Lock` skips a second exit while one is in progress. Every mode checks `PortfolioManager.is_position_open` before the SELL, so a sweep whose quote returns after a tick has already closed the row does not sell those shares again. A closed row returns without an order. `get_position` still returns closed rows. The position update and its tax-lot insert commit together under `_write_lock`; a failed insert rolls both back (`copier.py::_exit_position_locked`, `portfolio.py::is_position_open`, `portfolio.py::close_position`, PR #176, PR #183)
 18. **Entry-cap reservation** — a global lock protects the count check and pending-entry reservation; order I/O and DB writes run outside it
-19. **Fee-aware copy gate** — sizing runs first, then post-fee edge is checked and shares are reduced to fit the all-in entry budget
+19. **Fee-aware copy gate** — before reserving exposure, the copier checks a changed quote against the source price, the entry band, and the post-fee edge. The estimated all-in fill must also leave enough upside to meet the configured minimum reward/risk at the computed take-profit and stop-loss. Shares are sized to fit the entry budget
 20. **Wallet address normalization** — all Ethereum addresses lowercased at ingestion to prevent case-mixing dict lookup misses
 
 ## Testing
