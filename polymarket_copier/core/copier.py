@@ -396,52 +396,25 @@ class CopyTrader:
 
         ct = self.config.copy_trading
 
-        if event.price > 0:
-            # H6: directional deviation gate — only adverse moves (we'd pay MORE than
-            # the whale) gate the copy.  A favorable move (whale bought YES@0.40, price
-            # now 0.36) has more upside to the same TP, so it should never be rejected.
-            # We also guard against a collapsed price (>max_favorable_deviation below the
-            # whale's entry) which likely signals adverse news rather than a good fill.
-            signed_dev = (current_price - event.price) / event.price  # +ve = more expensive
-            if signed_dev > ct.max_price_deviation:
-                logger.info(
-                    "Skip: adverse price move +%.1f%% (current=%.4f whale=%.4f > max %.1f%%)",
-                    signed_dev * 100,
-                    current_price,
-                    event.price,
-                    ct.max_price_deviation * 100,
-                )
-                record_skip(
-                    "adverse_price_move",
-                    deviation_pct=round(signed_dev * 100, 2),
-                    current_price=current_price,
-                    whale_price=event.price,
-                )
-                return
-            if signed_dev < -ct.max_favorable_deviation:
-                logger.info(
-                    "Skip: price collapsed %.1f%% below whale entry (likely adverse news)",
-                    abs(signed_dev) * 100,
-                )
-                record_skip(
-                    "favorable_collapse",
-                    deviation_pct=round(signed_dev * 100, 2),
-                    current_price=current_price,
-                    whale_price=event.price,
-                )
-                return
+        def accepts_quote(price: float) -> bool:
+            # H6: tolerate favorable moves up to the configured collapse limit.
+            if event.price > 0:
+                deviation = (price - event.price) / event.price
+                if deviation > ct.max_price_deviation or deviation < -ct.max_favorable_deviation:
+                    record_skip(
+                        "adverse_price_move" if deviation > 0 else "favorable_collapse",
+                        deviation_pct=round(deviation * 100, 2),
+                        current_price=price,
+                        whale_price=event.price,
+                    )
+                    return False
+            # H7: the band applies to the quote used for the order.
+            if not (ct.min_entry_price <= price <= ct.max_entry_price):
+                record_skip("entry_price_band", current_price=price)
+                return False
+            return True
 
-        # 4b. H7: entry-price band gate. Skip extreme prices where edge after fees
-        # is effectively zero: a YES at 0.97 has ~3¢ upside vs 97¢ downside,
-        # turning into a negative-EV trade after the ~2.5% round-trip cost.
-        if not (ct.min_entry_price <= current_price <= ct.max_entry_price):
-            logger.info(
-                "Skip: entry price %.4f outside band [%.2f, %.2f]",
-                current_price,
-                ct.min_entry_price,
-                ct.max_entry_price,
-            )
-            record_skip("entry_price_band", current_price=current_price)
+        if not accepts_quote(current_price):
             return
 
         # 5. Market volume check.
@@ -517,25 +490,26 @@ class CopyTrader:
         # 4c. H5/PR2: pre-copy edge check — use price-shaped taker fees and the
         # current mode's slippage model rather than a flat fee multiplier.
         fee_rate, fee_source = self._fee_rate_for_market(market, clob_fee_rate, ct.taker_fee_rate())
-        tp_estimate, _ = self.risk._compute_thresholds(current_price)
-        expected_entry = self._expected_entry_fill_price(current_price, copy_size_usdc, fee_rate)
-        expected_exit = net_sell_fill_price(tp_estimate, 0.0, fee_rate)
-        if expected_exit <= expected_entry:
-            logger.info(
-                "Skip: post-fee edge exhausted (tp_net=%.4f <= entry_gross=%.4f fee_rate=%.4f source=%s)",
-                expected_exit,
-                expected_entry,
-                fee_rate,
-                fee_source,
-            )
+
+        def entry_cost_with_edge(quote: float) -> float | None:
+            tp_estimate, _ = self.risk._compute_thresholds(quote)
+            entry_cost = self._expected_entry_fill_price(quote, copy_size_usdc, fee_rate)
+            expected_exit = net_sell_fill_price(tp_estimate, 0.0, fee_rate)
+            if expected_exit > entry_cost:
+                return entry_cost
             record_skip(
                 "post_fee_edge",
+                current_price=quote,
                 tp_estimate=round(tp_estimate, 4),
-                entry_gross=round(expected_entry, 4),
+                entry_gross=round(entry_cost, 4),
                 tp_net=round(expected_exit, 4),
                 fee_rate=round(fee_rate, 6),
                 fee_source=fee_source,
             )
+            return None
+
+        expected_entry = entry_cost_with_edge(current_price)
+        if expected_entry is None:
             return
 
         resolve_ts = None
@@ -547,33 +521,45 @@ class CopyTrader:
             #     call; holding the entry lock over I/O would head-of-line block every
             #     other candidate copy while we wait on Gamma/CLOB. `_pending_entries`
             #     keeps the cap checks below sound once the lock is released.
-            current_price2 = await self.gamma.get_market_price(event.token_id)
-            if current_price2 is None:
+            final_quote = await self.gamma.get_market_price(event.token_id)
+            if final_quote is None:
                 logger.info("Skip: price unavailable during edge revalidation")
                 record_skip("missing_price")
                 return
-            if current_price > 0:
-                adverse_move = (current_price2 - current_price) / current_price
-                if adverse_move > ct.max_price_deviation:
-                    logger.info(
-                        "Skip: price moved +%.2f%% during revalidation (> %.2f%%)",
-                        adverse_move * 100,
-                        ct.max_price_deviation * 100,
-                    )
-                    record_skip(
-                        "edge_revalidation",
-                        revalidation_move_pct=round(adverse_move * 100, 2),
-                        old_price=current_price,
-                        new_price=current_price2,
-                    )
+            adverse_move = (final_quote - current_price) / current_price
+            if adverse_move > ct.max_price_deviation:
+                logger.info(
+                    "Skip: price moved +%.2f%% during revalidation (> %.2f%%)",
+                    adverse_move * 100,
+                    ct.max_price_deviation * 100,
+                )
+                record_skip(
+                    "edge_revalidation",
+                    revalidation_move_pct=round(adverse_move * 100, 2),
+                    old_price=current_price,
+                    new_price=final_quote,
+                )
+                return
+            if final_quote != current_price:
+                if not accepts_quote(final_quote):
                     return
-                # Favorable move? Recompute against the IMPROVED price so we don't buy
-                # less edge than the current book actually offers.
-                current_price = current_price2
+                expected_entry = entry_cost_with_edge(final_quote)
+                if expected_entry is None:
+                    return
+                current_price = final_quote
+
+        # H2: a capped take-profit can leave too little upside at the all-in
+        # entry cost. Compare at the same six-decimal precision as the stops.
+        reward_risk = self.risk.cfg.min_reward_risk
+        if reward_risk > 0:
+            take_profit, stop_loss = self.risk._compute_thresholds(expected_entry)
+            minimum_stop = round(expected_entry - (take_profit - expected_entry) / reward_risk, 6)
+            if take_profit == 1.0 and stop_loss < minimum_stop:
+                record_skip("reward_risk_floor", current_price=current_price, entry_gross=expected_entry)
+                return
 
         # Treat copy_size_usdc as an all-in ceiling. Sizing shares at the quote
         # would spend above the cap once BUY slippage and taker fees are applied.
-        expected_entry = self._expected_entry_fill_price(current_price, copy_size_usdc, fee_rate)
         size_shares = copy_size_usdc / max(expected_entry, 1e-6)
         order_size_usdc = current_price * size_shares
 

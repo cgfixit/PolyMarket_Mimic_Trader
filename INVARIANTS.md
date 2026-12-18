@@ -127,8 +127,9 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
 - **DD-03** `record_exit` releases exposure at the fill-mutated `entry_price`, not the
   registered notional — books drift on every reconciled fill.
 - **DD-04** `min_reward_risk` floor violated for entries ≳ 0.97 (post-cap TP clamp). The
-  invariant test deliberately covers only [0.05, 0.95]; do not widen `max_entry_price`
-  without fixing this.
+  threshold calculation can still produce this pair. Before reserving an entry,
+  `CopyTrader.handle_trade_event` skips a modeled fill if the capped TP and SL
+  cannot meet the configured floor (`tests/test_copier.py::TestEdgeRevalidation`).
 - ~~**DD-05**~~ **FIXED** (commit `ff9761c`, PR #190) — a WS update with a missing,
   boolean, unparseable, or out-of-range price is ignored. An explicit numeric zero
   still emits a tick. Pinned by

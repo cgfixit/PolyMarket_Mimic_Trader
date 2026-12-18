@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 import time
 from unittest.mock import AsyncMock
@@ -242,14 +243,64 @@ class TestOrderFailureExposureRelease:
 
 
 class TestEdgeRevalidation:
-    """M1: re-fetch the price after acquiring the entry lock and skip if it moved
-    adversely beyond max_price_deviation since detection. Guards against entering on
-    a stale edge after waiting behind another concurrent entry."""
+    """Final quote checks run before exposure reservation and paper order submission."""
+
+    @pytest.mark.parametrize(
+        ("source", "first", "final", "reason"),
+        [
+            (0.950, 0.950, 0.968, "entry_price_band"),
+            (0.050, 0.050, 0.049, "entry_price_band"),
+            (0.50, 0.509, 0.515, "adverse_price_move"),
+            (0.50, 0.50, 0.40, "favorable_collapse"),
+        ],
+    )
+    async def test_rejected_final_quote(self, copier, gamma, caplog, source, first, final, reason):
+        """A refreshed quote must still qualify before the copier reserves or submits (#179)."""
+        gamma.get_market_price.side_effect = [first, final]
+        reserve = AsyncMock(wraps=copier.risk.build_position)
+        submit = AsyncMock(wraps=copier.clob.place_order_with_timeout)
+        copier.risk.build_position = reserve
+        copier.clob.place_order_with_timeout = submit
+
+        with caplog.at_level(logging.INFO, logger="polymarket_copier"):
+            await copier.handle_trade_event(buy_event(price=source))
+
+        assert await copier.portfolio.position_count() == 0
+        reserve.assert_not_awaited()
+        submit.assert_not_awaited()
+        assert copier.risk.total_exposure() == 0
+        skips = [r.data for r in caplog.records if getattr(r, "data", {}).get("event") == "copy_skipped"]
+        assert [(s["reason"], s["current_price"]) for s in skips] == [(reason, final)]
+
+    @pytest.mark.parametrize(
+        ("first", "final", "fee_rate", "reason"),
+        [
+            (0.885, 0.898, 0.25, "post_fee_edge"),
+            (0.950, 0.968, 0.08, "reward_risk_floor"),
+        ],
+    )
+    async def test_recheck_uses_final_entry_economics(self, copier, gamma, caplog, first, final, fee_rate, reason):
+        """An in-band quote can exhaust the edge or leave too little achievable upside."""
+        copier.config.copy_trading.max_entry_price = 0.99
+        gamma.get_market_fee_rate.return_value = fee_rate
+        gamma.get_market_price.side_effect = [first, final]
+        with caplog.at_level(logging.INFO, logger="polymarket_copier"):
+            await copier.handle_trade_event(buy_event(price=first))
+        skips = [r.data for r in caplog.records if getattr(r, "data", {}).get("event") == "copy_skipped"]
+        assert [(s["reason"], s["current_price"]) for s in skips] == [(reason, final)]
+        assert await copier.portfolio.position_count() == 0
+        assert copier.risk.total_exposure() == 0
+
+    async def test_rounded_uncapped_thresholds_allow_entry(self, copier, gamma):
+        """Rounding TP and SL separately must not reject an ordinary in-band fill."""
+        gamma.get_market_price.side_effect = [0.59, 0.5939]
+        await copier.handle_trade_event(buy_event(price=0.59))
+        assert await copier.portfolio.position_count() == 1
 
     @pytest.mark.asyncio
     async def test_edge_collapse_skips_entry(self, copier, gamma):
-        # Detection price 0.50 (passes H6 gate vs event 0.50), but by the time we
-        # hold the lock the price jumped to 0.60 (+20% adverse) → skip.
+        # Detection price 0.50 (passes H6 gate vs event 0.50), but the refreshed
+        # quote jumped to 0.60 (+20% adverse) → skip.
         gamma.get_market_price = AsyncMock(side_effect=[0.50, 0.60])
         await copier.handle_trade_event(buy_event(price=0.50))
         assert await copier.portfolio.position_count() == 0
