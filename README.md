@@ -160,8 +160,8 @@ All trading parameters are in `config.yaml`. The defaults are conservative:
 | `mirror_source_exits` | true | Exit when the tracked trader exits (SOURCE_EXIT) |
 | `paper_fill_slippage_pct` | 0.005 | Half-spread slippage in paper mode (~0.5%) |
 | `paper_taker_fee_rate` | 0.08 | Fallback taker fee RATE (used only when live CLOB/Gamma fee data is unavailable); actual fee is price-shaped: `rate * price * (1 - price)`. 0.08 gives a 2% peak at p=0.5, above every real category cap |
-| `metrics_enabled` | false | Enable Prometheus metrics scrape endpoint |
-| `metrics_port` | 9090 | Port for Prometheus scrape endpoint |
+| `metrics_enabled` | false | Enable Prometheus metrics scrape endpoint on `127.0.0.1` (loopback) |
+| `metrics_port` | 9090 | Port for the loopback Prometheus scrape endpoint |
 
 ### Running
 
@@ -296,7 +296,7 @@ Polymarket Data API                    Polymarket CLOB WebSocket
 
 ## Observability
 
-When `metrics_enabled: true` in `config.yaml`, a Prometheus scrape endpoint is exposed on `metrics_port` (default 9090). Available metrics:
+When `metrics_enabled: true` in `config.yaml`, a Prometheus scrape endpoint is exposed on `127.0.0.1:<metrics_port>` (loopback only; default port 9090). Available metrics:
 
 - `copybot_bankroll_usd` — current bankroll
 - `copybot_daily_pnl_usd` — today's realized PnL

@@ -151,7 +151,7 @@ def prometheus_available() -> bool:
 
 
 def start_metrics_server(port: int = 9090) -> bool:
-    """Start the Prometheus scrape endpoint on the given port.
+    """Start the Prometheus scrape endpoint on 127.0.0.1 (loopback) at the given port.
 
     Returns True if the HTTP server started, False if prometheus_client is not
     installed (metrics remain no-ops). Never raises on a missing dependency.
@@ -159,6 +159,6 @@ def start_metrics_server(port: int = 9090) -> bool:
     if not _PROM_AVAILABLE:
         logger.warning("prometheus_client not installed. Metrics disabled. Install with: pip install prometheus-client")
         return False
-    start_http_server(port)
-    logger.info("Prometheus metrics server started on port %d", port)
+    start_http_server(port, addr="127.0.0.1")
+    logger.info("Prometheus metrics server started on 127.0.0.1:%d", port)
     return True
