@@ -76,12 +76,15 @@ class TestServerAndAvailability:
         assert start_metrics_server(9099) is False
 
     def test_start_server_starts_when_available(self, monkeypatch):
+        """Guards issue #196: the scrape server must bind loopback, not 0.0.0.0."""
         called = {}
 
-        def fake_start(port):
+        def fake_start(port, addr=""):
             called["port"] = port
+            called["addr"] = addr
 
         monkeypatch.setattr(metrics, "_PROM_AVAILABLE", True)
         monkeypatch.setattr(metrics, "start_http_server", fake_start, raising=False)
         assert start_metrics_server(9098) is True
         assert called["port"] == 9098
+        assert called["addr"] == "127.0.0.1"
