@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 
 import pytest
 
@@ -495,3 +496,71 @@ class TestModeColumnMigration:
         pm2 = PortfolioManager(db_path=db_path)
         await pm2.init()  # must not raise "duplicate column" on second init
         await pm2.close()
+
+
+class TestReservedUsdcMigration:
+    @pytest.mark.asyncio
+    async def test_pre_existing_db_gains_nullable_reserved_usdc_column(self, tmp_path):
+        """A database created before reserved_usdc existed must migrate in place
+        and leave old rows NULL so restore/exit can fall back to entry*shares."""
+        import aiosqlite
+
+        db_path = str(tmp_path / "legacy_reserved.db")
+        legacy_schema = """
+        CREATE TABLE positions (
+            position_id TEXT PRIMARY KEY, market_id TEXT NOT NULL,
+            token_id TEXT NOT NULL, trader_address TEXT NOT NULL,
+            entry_price REAL NOT NULL, tp_price REAL NOT NULL,
+            sl_price REAL NOT NULL, peak_price REAL NOT NULL,
+            size_shares REAL NOT NULL, entry_time REAL NOT NULL,
+            resolve_time REAL, status TEXT NOT NULL DEFAULT 'open',
+            exit_price REAL, exit_reason TEXT, realized_pnl REAL, closed_at REAL,
+            mode TEXT
+        );
+        """
+        async with aiosqlite.connect(db_path) as db:
+            await db.executescript(legacy_schema)
+            await db.execute(
+                """INSERT INTO positions
+                   (position_id, market_id, token_id, trader_address, entry_price,
+                    tp_price, sl_price, peak_price, size_shares, entry_time, status, mode)
+                   VALUES ('legacy-1','m','t','0xw',0.5,0.7,0.4,0.5,100,1000,'open','paper')"""
+            )
+            await db.commit()
+
+        pm = PortfolioManager(db_path=db_path)
+        await pm.init()
+        try:
+            loaded = await pm.get_position("legacy-1")
+            assert loaded is not None
+            assert loaded.reserved_usdc is None
+            cursor = await pm._require_db().execute("PRAGMA table_info(positions)")
+            columns = {row[1] for row in await cursor.fetchall()}
+            assert "reserved_usdc" in columns
+        finally:
+            await pm.close()
+
+        pm2 = PortfolioManager(db_path=db_path)
+        await pm2.init()  # second init must be idempotent
+        await pm2.close()
+
+    @pytest.mark.asyncio
+    async def test_open_position_round_trips_reserved_usdc(self, portfolio, rm):
+        pos = await make_position(rm)
+        await portfolio.open_position(pos)
+        loaded = await portfolio.get_position(pos.position_id)
+        assert loaded is not None
+        assert loaded.reserved_usdc == pos.reserved_usdc
+
+    @pytest.mark.asyncio
+    async def test_partial_close_scales_persisted_reserved_usdc(self, portfolio, rm):
+        pos = await make_position(rm, size=100.0)
+        await portfolio.open_position(pos)
+        reserved = pos.reserved_usdc
+        assert reserved is not None
+        pnl = await portfolio.close_position(pos.position_id, 0.60, ExitReason.TAKE_PROFIT, filled_shares=40.0)
+        assert pnl == pytest.approx(4.0)
+        remaining = await portfolio.get_position(pos.position_id)
+        assert remaining is not None
+        assert remaining.size_shares == pytest.approx(60.0)
+        assert remaining.reserved_usdc == reserved * Decimal("60.0") / Decimal("100.0")

@@ -395,3 +395,85 @@ class TestStartupDemotionRecompute:
         assert observed["wallets"] == ["0xwhale"]
         assert observed["demoted"] == set()
         assert "0xwhale" in observed["priors"]
+
+
+async def _run_bot_until_monitor(tmp_path, monkeypatch):
+    from polymarket_copier.core.monitor import TradeMonitor
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("polymarket_copier.main.load_config", lambda **_: AppConfig(mode="paper"))
+    session = FakeSession({"data": [], "pagination": {"next_cursor": None}}, status=200)
+    session.closed = False
+    session.close = AsyncMock()
+    monkeypatch.setattr("polymarket_copier.main.aiohttp.ClientSession", lambda **_: session)
+    monkeypatch.setattr("polymarket_copier.main.aiohttp.TCPConnector", MagicMock())
+    monkeypatch.setattr("polymarket_copier.main._install_shutdown_handlers", lambda *_: None)
+    restored = []
+    original = RiskManager.rehydrate_exposure
+
+    def capture(self, market_id, trader_address, value):
+        restored.append(value)
+        return original(self, market_id, trader_address, value)
+
+    monkeypatch.setattr(RiskManager, "rehydrate_exposure", capture)
+
+    async def observe(monitor):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(TradeMonitor, "run", observe)
+    await asyncio.wait_for(run_bot(mode="paper"), timeout=3)
+    return restored
+
+
+async def test_restart_restores_persisted_reserved_notional(tmp_path, monkeypatch):
+    """Restart must restore the persisted pre-fill reservation, not fill*shares."""
+    store = PortfolioManager(str(tmp_path / "data" / "positions.db"))
+    (tmp_path / "data").mkdir()
+    await store.init()
+    risk = RiskManager(RiskConfig(), 10_000)
+    lot = await risk.build_position("paper-lot", "condition", "outcome", "demo", 0.5, 100)
+    reserved = lot.reserved_usdc
+    lot.entry_price = 0.55  # fill-mutated after reservation
+    await store.open_position(lot)
+    await store.close()
+
+    restored = await _run_bot_until_monitor(tmp_path, monkeypatch)
+    assert reserved is not None
+    assert len(restored) == 1
+    assert restored[0] == reserved
+    assert restored[0] != lot.entry_price * lot.size_shares
+
+
+async def test_restart_legacy_null_reserved_falls_back_to_entry_notional(tmp_path, monkeypatch):
+    """A legacy open row with NULL reserved_usdc still restores entry*shares."""
+    import aiosqlite
+
+    db_dir = tmp_path / "data"
+    db_dir.mkdir()
+    db_path = str(db_dir / "positions.db")
+    legacy_schema = """
+    CREATE TABLE positions (
+        position_id TEXT PRIMARY KEY, market_id TEXT NOT NULL,
+        token_id TEXT NOT NULL, trader_address TEXT NOT NULL,
+        entry_price REAL NOT NULL, tp_price REAL NOT NULL,
+        sl_price REAL NOT NULL, peak_price REAL NOT NULL,
+        size_shares REAL NOT NULL, entry_time REAL NOT NULL,
+        resolve_time REAL, status TEXT NOT NULL DEFAULT 'open',
+        exit_price REAL, exit_reason TEXT, realized_pnl REAL, closed_at REAL,
+        mode TEXT
+    );
+    """
+    async with aiosqlite.connect(db_path) as db:
+        await db.executescript(legacy_schema)
+        await db.execute(
+            """INSERT INTO positions
+               (position_id, market_id, token_id, trader_address, entry_price,
+                tp_price, sl_price, peak_price, size_shares, entry_time, status, mode)
+               VALUES ('legacy-lot','condition','outcome','demo',0.5,0.7,0.4,0.5,100,1000,'open','paper')"""
+        )
+        await db.commit()
+
+    restored = await _run_bot_until_monitor(tmp_path, monkeypatch)
+    assert len(restored) == 1
+    assert float(restored[0]) == pytest.approx(50.0)
+

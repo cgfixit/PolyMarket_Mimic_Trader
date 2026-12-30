@@ -52,6 +52,7 @@ Unless stated otherwise, "test" means `tests/test_invariants.py::<name>`.
 | `build_position()` is the single cap-enforcement point: per-market, per-trader, and total caps all raise before any state is written | `risk_manager.py::build_position` | `test_build_position_enforces_per_market_cap` / `_per_trader_allocation_cap` / `_total_exposure_cap` |
 | Every post-reservation failure fully rolls back: exposure (market **and** trader), position cache, pending counter | `copier.py::handle_trade_event` failure paths | `test_failed_order_rolls_back_exposure_cache_and_pending_counter`, `test_zero_fill_releases_the_full_registered_notional` |
 | Partial fills release `registered_notional × unfilled_fraction` (registered = pre-fill price × intended shares) | `copier.py` (10b) | `test_partial_fill_releases_the_unfilled_fraction_of_registered_notional` |
+| Successful exits release the remaining persisted `reserved_usdc` (pre-fill reserved notional), not the fill-mutated `entry_price * size_shares`. Legacy rows with a NULL column fall back to that product. Restart restoration uses the same basis | `risk_manager.py::record_exit`, `main.py` restore | `test_record_exit_releases_reserved_notional_after_fill_mutation` |
 | `release_exposure()` without `trader_address` leaks the per-trader allocation — every rollback call site MUST pass it | `risk_manager.py::release_exposure` | `test_release_without_trader_address_leaves_trader_allocation_reserved` |
 | Exposure never goes negative (over-release clamps at zero) | same | `test_exposure_never_goes_negative_on_over_release` |
 | A `Position` cannot exist without TP/SL — construct only via `build_position()` | `risk_manager.py::Position.__post_init__` | `test_positions_cannot_be_constructed_without_thresholds` |
@@ -124,8 +125,17 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
   private-key and `signature_type=3`/funder checks both fire regardless of whether `"live"`
   came from YAML or `--mode`. Pinned by
   `test_cli_mode_override_to_live_revalidates_key_and_funder_checks`.
-- **DD-03** `record_exit` releases exposure at the fill-mutated `entry_price`, not the
-  registered notional — books drift on every reconciled fill.
+- ~~**DD-03**~~ **FIXED** — `build_position` stores the pre-fill reserved notional on
+  `Position.reserved_usdc` and SQLite persists it in a nullable `positions.reserved_usdc`
+  column. Partial entry fills reduce that remainder in proportion to unfilled shares.
+  `record_exit` (partial and full) and restart restoration release or restore that
+  remaining reservation, so a reconciled fill no longer drifts the books. Legacy rows
+  whose column is `NULL` fall back to `entry_price * size_shares`. Pinned by
+  `test_record_exit_releases_reserved_notional_after_fill_mutation`,
+  `tests/test_risk_manager.py::TestMarketExposureCap::test_fill_below_quote_releases_the_full_reservation`,
+  `tests/test_risk_manager.py::TestMarketExposureCap::test_fill_above_quote_does_not_eat_sibling_reservation`,
+  `tests/test_portfolio.py::TestReservedUsdcMigration`, and
+  `tests/test_main.py::test_restart_restores_persisted_reserved_notional`.
 - **DD-04** `min_reward_risk` floor violated for entries ≳ 0.97 (post-cap TP clamp). The
   threshold calculation can still produce this pair. Before reserving an entry,
   `CopyTrader.handle_trade_event` skips a modeled fill if the capped TP and SL

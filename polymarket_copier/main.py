@@ -20,7 +20,7 @@ from polymarket_copier.core import metrics
 from polymarket_copier.core.copier import CopyTrader
 from polymarket_copier.core.monitor import TradeMonitor
 from polymarket_copier.core.portfolio import PortfolioManager
-from polymarket_copier.core.risk_manager import RiskConfig, RiskManager
+from polymarket_copier.core.risk_manager import RiskConfig, RiskManager, reserved_exposure_usdc
 from polymarket_copier.core.tracker import TrackerClient, TrackerConfig
 from polymarket_copier.utils.logger import setup_logger
 
@@ -232,7 +232,7 @@ async def run_bot(config_path: Optional[str] = None, mode: Optional[Literal["pap
         risk_manager.rehydrate_exposure(
             market_id=pos.market_id,
             trader_address=pos.trader_address,
-            value=pos.entry_price * pos.size_shares,
+            value=reserved_exposure_usdc(pos),
         )
 
     shutdown_event = asyncio.Event()
