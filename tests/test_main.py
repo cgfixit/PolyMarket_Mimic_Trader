@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from polymarket_copier.config import AppConfig, ConfigError
+from polymarket_copier.core.copier import CopyTrader
 from polymarket_copier.core.portfolio import PortfolioManager
 from polymarket_copier.core.risk_manager import ExitReason, RiskConfig, RiskManager
 from polymarket_copier.main import (
@@ -199,7 +200,12 @@ class TestBotShutdown:
         monkeypatch.setattr("polymarket_copier.main.TrackerClient", lambda **_: tracker)
         clob = MagicMock(preload_credentials=AsyncMock(), close=AsyncMock())
         monkeypatch.setattr("polymarket_copier.main.ClobClient", lambda _: clob)
-        copier = MagicMock(rehydrate_position_cache=AsyncMock(), check_all_exits=AsyncMock())
+        copier = MagicMock(
+            rehydrate_position_cache=AsyncMock(),
+            check_all_exits=AsyncMock(),
+            check_trader_demotion=AsyncMock(return_value=[]),
+        )
+        copier.is_demoted.return_value = False
         monkeypatch.setattr("polymarket_copier.main.CopyTrader", lambda *args: copier)
         stop = asyncio.Event()
         signal_callback = None
@@ -276,6 +282,119 @@ async def test_discovery_without_wallets_still_supervises_open_lot(tmp_path, mon
     await asyncio.wait_for(run_bot(mode="paper"), timeout=3)
     assert observed == [([], {"outcome"})]
     session.close.assert_awaited_once()
+
+
+async def _seed_closed_copies(portfolio, risk, wallet: str, n: int, exit_price: float, prefix: str) -> None:
+    reason = ExitReason.TAKE_PROFIT if exit_price > 0.50 else ExitReason.STOP_LOSS
+    for i in range(n):
+        pos = await risk.build_position(
+            position_id=f"{prefix}-{i}",
+            market_id=f"{prefix}-m{i}",
+            token_id=f"{prefix}-t{i}",
+            trader_address=wallet,
+            entry_price=0.50,
+            size_shares=10.0,
+        )
+        await portfolio.open_position(pos, mode="paper")
+        await portfolio.close_position(pos.position_id, exit_price, reason)
+
+
+class TestStartupDemotionRecompute:
+    """Startup reseeds demotion from SQLite before the first poll."""
+
+    async def _run_until_first_poll(self, tmp_path, monkeypatch, wallets: list[str]):
+        from polymarket_copier.core.monitor import TradeMonitor
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("polymarket_copier.main.load_config", lambda **_: AppConfig(mode="paper"))
+        traders = [
+            SimpleNamespace(stats=SimpleNamespace(address=addr, win_rate=0.6, mean_pnl=0.1), score=1, rank=i + 1)
+            for i, addr in enumerate(wallets)
+        ]
+        tracker = MagicMock(top_traders=traders)
+        tracker.refresh = AsyncMock(return_value=traders)
+        tracker.top_wallet_addresses.return_value = list(wallets)
+        tracker.last_refresh.return_value = 0
+        monkeypatch.setattr("polymarket_copier.main.TrackerClient", lambda **_: tracker)
+        session = FakeSession({"data": [], "pagination": {"next_cursor": None}})
+        session.closed = False
+        session.close = AsyncMock()
+        monkeypatch.setattr("polymarket_copier.main.aiohttp.ClientSession", lambda **_: session)
+        monkeypatch.setattr("polymarket_copier.main.aiohttp.TCPConnector", MagicMock())
+        monkeypatch.setattr("polymarket_copier.main._install_shutdown_handlers", lambda *_: None)
+
+        captured: dict[str, object] = {}
+        real_copy_trader = CopyTrader
+
+        def _capture_copier(*args, **kwargs):
+            inst = real_copy_trader(*args, **kwargs)
+            captured["copier"] = inst
+            return inst
+
+        monkeypatch.setattr("polymarket_copier.main.CopyTrader", _capture_copier)
+        observed = []
+
+        async def observe(monitor):
+            copier = captured["copier"]
+            observed.append(
+                {
+                    "wallets": list(monitor._wallets),
+                    "priors": dict(copier._tracker_win_rates),
+                    "demoted": set(copier._demoted_traders),
+                }
+            )
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(TradeMonitor, "run", observe)
+        await asyncio.wait_for(run_bot(mode="paper"), timeout=3)
+        assert observed, "monitor.run was not reached"
+        return observed[0]
+
+    async def test_startup_redemotes_underperforming_wallet_before_first_poll(self, tmp_path, monkeypatch):
+        store = PortfolioManager(str(tmp_path / "data" / "positions.db"))
+        (tmp_path / "data").mkdir()
+        await store.init()
+        risk = RiskManager(RiskConfig(max_trader_allocation=1.0, max_total_exposure_pct=1.0), 10_000)
+        await _seed_closed_copies(store, risk, "0xweak", 10, 0.40, "weak")
+        await store.close()
+
+        observed = await self._run_until_first_poll(tmp_path, monkeypatch, ["0xweak", "0xkeep"])
+
+        assert observed["wallets"] == ["0xkeep"]
+        assert "0xweak" in observed["demoted"]
+        assert "0xweak" not in observed["priors"]
+        assert "0xkeep" in observed["priors"]
+
+    async def test_startup_does_not_demote_below_min_sample_or_above_threshold(self, tmp_path, monkeypatch):
+        store = PortfolioManager(str(tmp_path / "data" / "positions.db"))
+        (tmp_path / "data").mkdir()
+        await store.init()
+        risk = RiskManager(RiskConfig(max_trader_allocation=1.0, max_total_exposure_pct=1.0), 10_000)
+        await _seed_closed_copies(store, risk, "0xsmall", 9, 0.40, "small")
+        await _seed_closed_copies(store, risk, "0xgood", 10, 0.60, "good")
+        await store.close()
+
+        observed = await self._run_until_first_poll(tmp_path, monkeypatch, ["0xsmall", "0xgood"])
+
+        assert observed["wallets"] == ["0xsmall", "0xgood"]
+        assert observed["demoted"] == set()
+        assert "0xsmall" in observed["priors"]
+        assert "0xgood" in observed["priors"]
+
+    async def test_startup_does_not_redemote_wallet_whose_wilson_bound_recovered(self, tmp_path, monkeypatch):
+        store = PortfolioManager(str(tmp_path / "data" / "positions.db"))
+        (tmp_path / "data").mkdir()
+        await store.init()
+        risk = RiskManager(RiskConfig(max_trader_allocation=1.0, max_total_exposure_pct=1.0), 10_000)
+        await _seed_closed_copies(store, risk, "0xwhale", 10, 0.40, "loss")
+        await _seed_closed_copies(store, risk, "0xwhale", 6, 0.80, "win")
+        await store.close()
+
+        observed = await self._run_until_first_poll(tmp_path, monkeypatch, ["0xwhale"])
+
+        assert observed["wallets"] == ["0xwhale"]
+        assert observed["demoted"] == set()
+        assert "0xwhale" in observed["priors"]
 
 
 async def _run_bot_until_monitor(tmp_path, monkeypatch):

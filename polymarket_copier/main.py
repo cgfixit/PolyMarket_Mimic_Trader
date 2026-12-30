@@ -198,9 +198,15 @@ async def run_bot(config_path: Optional[str] = None, mode: Optional[Literal["pap
         return
 
     wallets = tracker.top_wallet_addresses()
-    logger.info("Tracking %d wallets", len(wallets))
 
     copier = CopyTrader(risk_manager, portfolio, clob_client, gamma_client, config)
+    # Recompute demotion from closed-copy win rates before priors, monitor
+    # membership, or the first poll. A restart must not copy a wallet whose
+    # Wilson bound is still below min_win_rate, and a recovered wallet must
+    # not stay excluded solely because the previous process demoted it.
+    await copier.check_trader_demotion()
+    wallets = [addr for addr in wallets if not copier.is_demoted(addr)]
+    logger.info("Tracking %d wallets", len(wallets))
     copier.update_tracker_win_rates({t.stats.address: t.stats.win_rate for t in top_traders})
     # H18: feed the demonstrated-edge signal (mean per-trade ROI) for Kelly seeding.
     copier.update_tracker_mean_pnl({t.stats.address: t.stats.mean_pnl for t in top_traders})
@@ -296,19 +302,31 @@ async def run_bot(config_path: Optional[str] = None, mode: Optional[Literal["pap
                     logger.warning("Trader refresh unavailable: %s", exc)
                     new_traders = []
                 if new_traders:
-                    # H13: a wallet demoted earlier is absent from the prior maps,
-                    # so the scan below will not name it again. Drop it here or
-                    # the refresh puts it back on the monitor.
+                    # H13: a currently demoted wallet must stay off the monitor.
+                    # Drop it here or the refresh puts it back.
                     active = [t for t in new_traders if not copier.is_demoted(t.stats.address)]
                     await monitor.set_wallets([t.stats.address for t in active])
-                    copier.update_tracker_win_rates({t.stats.address: t.stats.win_rate for t in active})
-                    copier.update_tracker_mean_pnl({t.stats.address: t.stats.mean_pnl for t in active})
+                    # Pass the full ranking so a later reinstatement can restore
+                    # Kelly priors. update_* still drops currently demoted wallets
+                    # from the live maps.
+                    copier.update_tracker_win_rates({t.stats.address: t.stats.win_rate for t in new_traders})
+                    copier.update_tracker_mean_pnl({t.stats.address: t.stats.mean_pnl for t in new_traders})
                     _update_tracker_metrics(tracker)
                     logger.info("Rebalanced: now tracking %d wallets", len(monitor._wallets))
             demoted = await copier.check_trader_demotion()
-            if demoted:
-                remaining = [w for w in monitor._wallets if not copier.is_demoted(w)]
+            remaining = [w for w in monitor._wallets if not copier.is_demoted(w)]
+            monitored = {w.lower() for w in remaining}
+            # A reinstated wallet stays off the monitor until this loop runs.
+            # Re-add it only when it is no longer demoted and still ranks.
+            for addr in tracker.top_wallet_addresses():
+                if copier.is_demoted(addr):
+                    continue
+                if addr.lower() not in monitored:
+                    remaining.append(addr)
+                    monitored.add(addr.lower())
+            if [w.lower() for w in remaining] != list(monitor._wallets):
                 await monitor.set_wallets(remaining)
+            if demoted:
                 logger.info("Demoted %d traders, now tracking %d", len(demoted), len(remaining))
 
     async def metrics_loop() -> None:

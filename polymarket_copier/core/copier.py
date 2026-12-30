@@ -36,6 +36,11 @@ from polymarket_copier.utils.logger import log_event
 
 logger = logging.getLogger("polymarket_copier")
 
+# One-sided 90% Wilson interval, matching the existing demotion scan.
+_WILSON_Z = 1.645
+# Default closed-copy sample required before a Wilson demotion or reinstatement.
+_DEMOTION_MIN_TRADES = 10
+
 _MAX_REASONABLE_TAKER_FEE_RATE = 0.25
 # Minimum order size ($0.01) — keeps Order model's gt=0 validation happy and
 # is a sensible practical floor for real order books.
@@ -71,6 +76,11 @@ class CopyTrader:
         # H18: tracker mean per-trade ROI per wallet — the demonstrated-edge signal
         # the Kelly seed path sizes from (instead of raw win rate).
         self._tracker_mean_pnl: dict[str, float] = {}
+        # Last full tracker ranking, including wallets currently demoted. Live
+        # maps drop demoted wallets; reinstatement restores from this cache so
+        # Kelly seeding does not silently fall back to flat size.
+        self._cached_tracker_win_rates: dict[str, float] = {}
+        self._cached_tracker_mean_pnl: dict[str, float] = {}
         # M4: wall-clock time of the last tracker update, for decaying a stale prior.
         self._tracker_updated_at: float = 0.0
         # C4: per-position asyncio locks prevent a double-exit race between two
@@ -78,10 +88,13 @@ class CopyTrader:
         # `AND status='open'` guard in close_position() is the belt; this is the
         # suspenders — it stops us placing two live SELL orders for one position.
         self._exit_locks: dict[str, asyncio.Lock] = {}
-        # H13: normalized wallets demoted for this process. Kelly priors drop
-        # them, new entries skip them, and a tracker refresh must not put them
-        # back on the monitor. The set is not persisted and nothing clears it.
-        # Open lots still exit on price and on a source SELL.
+        # H13: normalized wallets currently demoted. Kelly priors drop them, new
+        # entries skip them, and a tracker refresh must not put them back on the
+        # monitor. Startup recomputes the set from closed-copy win rates in
+        # SQLite so a restart cannot copy a wallet that still fails the Wilson
+        # floor. A later close that lifts the Wilson upper bound back to
+        # min_win_rate reinstates the wallet. Open lots still exit on price
+        # and on a source SELL.
         self._demoted_traders: set[str] = set()
         # H11: in-memory position cache keyed by token_id.  Avoids per-tick SQLite
         # reads on the TP/SL evaluation hot path.  Rehydrated at startup via
@@ -108,9 +121,9 @@ class CopyTrader:
         always uses the most recent leaderboard win rates as a prior during
         the warm-up period before the bot's own sample is large enough.
         """
-        self._tracker_win_rates = {
-            normalize_address(k): v for k, v in rates.items() if normalize_address(k) not in self._demoted_traders
-        }
+        normalized = {normalize_address(k): v for k, v in rates.items()}
+        self._cached_tracker_win_rates = dict(normalized)
+        self._tracker_win_rates = {k: v for k, v in normalized.items() if k not in self._demoted_traders}
         self._tracker_updated_at = time.time()  # M4: stamp for prior-decay
 
     def update_tracker_mean_pnl(self, rois: dict[str, float]) -> None:
@@ -120,18 +133,31 @@ class CopyTrader:
         TrackerClient.refresh(). The edge-based Kelly seed path derives a probability
         edge from these ROIs rather than from the favorite-buyer-biased win rate.
         """
-        self._tracker_mean_pnl = {
-            normalize_address(k): v for k, v in rois.items() if normalize_address(k) not in self._demoted_traders
-        }
+        normalized = {normalize_address(k): v for k, v in rois.items()}
+        self._cached_tracker_mean_pnl = dict(normalized)
+        self._tracker_mean_pnl = {k: v for k, v in normalized.items() if k not in self._demoted_traders}
         self._tracker_updated_at = time.time()  # M4: stamp for prior-decay
 
     def is_demoted(self, address: str) -> bool:
-        """True when this process has demoted the wallet.
+        """True when the wallet is currently demoted.
 
-        Members of ``_demoted_traders`` are normalized. Demotion lasts until
-        the process exits. There is no reinstatement.
+        Members of ``_demoted_traders`` are normalized. Demotion blocks a new
+        BUY until the wallet is reinstated or the process recomputes a recovered
+        Wilson bound.
         """
         return normalize_address(address) in self._demoted_traders
+
+    def _restore_tracker_priors(self, address: str) -> None:
+        """Put a reinstated wallet back on the live Kelly prior maps.
+
+        Does not stamp ``_tracker_updated_at``: restoring one wallet must not
+        reset prior-decay for the rest of the ranking.
+        """
+        addr = normalize_address(address)
+        if addr in self._cached_tracker_win_rates:
+            self._tracker_win_rates[addr] = self._cached_tracker_win_rates[addr]
+        if addr in self._cached_tracker_mean_pnl:
+            self._tracker_mean_pnl[addr] = self._cached_tracker_mean_pnl[addr]
 
     async def rehydrate_position_cache(self, open_positions: list[Position] | None = None) -> None:
         """Load all open DB positions into the in-memory cache (H11).
@@ -1063,6 +1089,9 @@ class CopyTrader:
             market_id=pos.market_id,
             token_id=pos.token_id,
         )
+        # A full close changes the wallet's closed-copy sample. Re-evaluate so a
+        # demoted wallet can reinstate as soon as remaining lots close as wins.
+        await self.check_trader_demotion()
 
     async def _handle_source_exit(self, event: TradeEvent) -> None:
         """Exit our copy position when the tracked trader exits theirs.
@@ -1121,28 +1150,65 @@ class CopyTrader:
             if reason != ExitReason.HOLD:
                 await self._exit_position(pos, price, reason)
 
+    def _wilson_upper_bound(self, win_rate: float, sample: int) -> float:
+        """Return the one-sided Wilson upper bound on a closed-copy win rate."""
+        n = sample
+        p = win_rate
+        z = _WILSON_Z
+        denom = 1 + z**2 / n
+        centre = (p + z**2 / (2 * n)) / denom
+        margin = (z * math.sqrt(p * (1 - p) / n + z**2 / (4 * n**2))) / denom
+        return centre + margin
+
+    async def _demotion_candidate_addresses(self) -> list[str]:
+        """Wallets whose closed-copy win rate can change demotion state.
+
+        Includes every wallet with a closed position (so a restart can recompute
+        demotion from SQLite), currently demoted wallets (so reinstatement still
+        runs after they leave the tracker priors), and wallets still in the
+        Kelly prior maps.
+        """
+        seen: set[str] = set()
+        ordered: list[str] = []
+        sources = [
+            await self.portfolio.list_trader_addresses_with_closed_positions(),
+            list(self._demoted_traders),
+            list(self._tracker_win_rates.keys()),
+        ]
+        for group in sources:
+            for addr in group:
+                normalized = normalize_address(addr)
+                if not normalized or normalized in seen:
+                    continue
+                seen.add(normalized)
+                ordered.append(normalized)
+        return ordered
+
     async def check_trader_demotion(
         self,
-        min_trades: int = 10,
+        min_trades: int = _DEMOTION_MIN_TRADES,
     ) -> list[str]:
-        """Drop tracked traders whose Wilson upper bound on copy win-rate is below
-        config min_win_rate. Returns list of demoted wallet addresses."""
-        demoted = []
+        """Demote wallets whose Wilson upper bound is below min_win_rate, and
+        reinstate demoted wallets whose bound has recovered to that floor.
+
+        Evaluates closed-copy win rates from SQLite. Returns the list of wallets
+        newly demoted on this call. Reinstated wallets leave ``_demoted_traders``
+        immediately; the next rebalance may put them back on the monitor if they
+        still qualify on the leaderboard.
+        """
+        demoted: list[str] = []
         min_win_rate = self.config.trader_selection.min_win_rate
-        for addr in list(self._tracker_win_rates.keys()):
+        for addr in await self._demotion_candidate_addresses():
             win_rate, sample = await self.portfolio.get_trader_win_rate(addr)
             if sample < min_trades:
                 continue
-            z = 1.645
-            n = sample
-            p = win_rate
-            denom = 1 + z**2 / n
-            centre = (p + z**2 / (2 * n)) / denom
-            margin = (z * math.sqrt(p * (1 - p) / n + z**2 / (4 * n**2))) / denom
-            wilson_upper = centre + margin
+            wilson_upper = self._wilson_upper_bound(win_rate, sample)
+            currently_demoted = addr in self._demoted_traders
             if wilson_upper < min_win_rate:
+                if currently_demoted:
+                    continue
                 demoted.append(addr)
-                self._demoted_traders.add(normalize_address(addr))
+                self._demoted_traders.add(addr)
                 logger.warning(
                     "Demoting trader %s: Wilson upper=%.3f < min_win_rate=%.3f (n=%d)",
                     addr[:10],
@@ -1160,6 +1226,26 @@ class CopyTrader:
                     observed_win_rate=round(win_rate, 4),
                     sample=sample,
                     reason="wilson_below_min_win_rate",
+                )
+            elif currently_demoted:
+                self._demoted_traders.discard(addr)
+                self._restore_tracker_priors(addr)
+                logger.info(
+                    "Reinstating trader %s: Wilson upper=%.3f >= min_win_rate=%.3f (n=%d)",
+                    addr[:10],
+                    wilson_upper,
+                    min_win_rate,
+                    sample,
+                )
+                log_event(
+                    logger,
+                    "trader_reinstated",
+                    trader=addr,
+                    wilson_upper=round(wilson_upper, 4),
+                    min_win_rate=min_win_rate,
+                    observed_win_rate=round(win_rate, 4),
+                    sample=sample,
+                    reason="wilson_recovered_to_min_win_rate",
                 )
         # Remove demoted traders from the tracker priors so Kelly stops using them
         for addr in demoted:
