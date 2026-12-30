@@ -412,6 +412,17 @@ class PortfolioManager:
             return 0.0, 0
         return wins / total, total
 
+    async def list_trader_addresses_with_closed_positions(self) -> list[str]:
+        """Return distinct trader addresses that have at least one closed position.
+
+        Used at startup to recompute demotion from persisted copy results. This
+        is a read of the existing ``positions`` table; it does not change schema.
+        """
+        db = self._require_db()
+        cursor = await db.execute("SELECT DISTINCT trader_address FROM positions WHERE status='closed'")
+        rows = await cursor.fetchall()
+        return [str(row[0]) for row in rows if row and row[0]]
+
     async def get_forward_paper_stats(self) -> dict:
         """Closed-PAPER-trade evidence for the forward-paper gate.
 

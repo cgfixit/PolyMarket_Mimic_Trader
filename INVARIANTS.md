@@ -142,10 +142,17 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
 - ~~**DD-08**~~ **FIXED** (commit `5c13152`) — subscription changes wake the heartbeat task
   and are pushed without waiting for inbound traffic. Pinned by
   `test_ws_heartbeat_pushes_subscription_update`.
-- ~~**DD-09**~~ **FIXED** (commit `78092a1`, PR #191) — `CopyTrader.is_demoted` skips a
-  new BUY in flat-size and Kelly mode. `rebalance_loop` drops demoted wallets before
-  `set_wallets` on refresh and after the Wilson scan. The set is memory for this
-  process. There is no reinstatement. After `rebalance_loop` removes the wallet with
+- ~~**DD-09**~~ **FIXED** (commit `78092a1`, PR #191) — `CopyTrader.is_demoted` skips a new BUY in flat-size and Kelly mode.
+  `rebalance_loop` drops demoted wallets before `set_wallets` on refresh and
+  after the Wilson scan, and never puts a currently demoted wallet back on the
+  monitor. `_demoted_traders` is still an in-memory set, but startup recomputes
+  it from closed-position win rates in SQLite before the first poll, so a wallet
+  that still fails the Wilson floor stays excluded across restarts. A wallet
+  whose closed sample is below the demotion minimum, or whose Wilson upper bound
+  is at least `min_win_rate`, is not demoted. When a later close lifts a demoted
+  wallet's Wilson upper bound back to `min_win_rate` or higher, the wallet is
+  reinstated (`trader_reinstated`) and the next `rebalance_loop` can include it
+  again if it still ranks. After `rebalance_loop` removes the wallet with
   `monitor.set_wallets`, a poll cycle that starts after that call does not fetch it
   (`TradeMonitor._poll_all_wallets` copies `_wallets`), so the running bot does not
   deliver a later source SELL. `CopyTrader.handle_trade_event` still mirrors a SELL
@@ -158,7 +165,7 @@ Fixed entries remain below as historical anchors; do not reopen them without a n
   `TRAILING_STOP` (only after a high above entry), or `TIME_EXIT` (only when
   elapsed time is at least `time_exit_hours`, the move is under
   `time_exit_min_range_move`, and `pnl_at(current_price) <= 0`). Pinned by
-  `tests/test_demotion.py`.
+  `tests/test_demotion.py` and `tests/test_main.py`.
 - **DD-10** Live fill reconciliation degrades to "assume full fill at quoted price" when the
   venue response lacks fill fields.
 - ~~**DD-11**~~ **FIXED** (commit `543970e`, PR #176) — `close_position` holds
