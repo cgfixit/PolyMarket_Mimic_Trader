@@ -69,6 +69,11 @@ class CopyTrader:
         # H18: tracker mean per-trade ROI per wallet — the demonstrated-edge signal
         # the Kelly seed path sizes from (instead of raw win rate).
         self._tracker_mean_pnl: dict[str, float] = {}
+        # Last full tracker ranking, including wallets currently demoted. Live
+        # maps drop demoted wallets; reinstatement restores from this cache so
+        # Kelly seeding does not silently fall back to flat size.
+        self._cached_tracker_win_rates: dict[str, float] = {}
+        self._cached_tracker_mean_pnl: dict[str, float] = {}
         # M4: wall-clock time of the last tracker update, for decaying a stale prior.
         self._tracker_updated_at: float = 0.0
         # C4: per-position asyncio locks prevent a double-exit race between two
@@ -109,9 +114,9 @@ class CopyTrader:
         always uses the most recent leaderboard win rates as a prior during
         the warm-up period before the bot's own sample is large enough.
         """
-        self._tracker_win_rates = {
-            normalize_address(k): v for k, v in rates.items() if normalize_address(k) not in self._demoted_traders
-        }
+        normalized = {normalize_address(k): v for k, v in rates.items()}
+        self._cached_tracker_win_rates = dict(normalized)
+        self._tracker_win_rates = {k: v for k, v in normalized.items() if k not in self._demoted_traders}
         self._tracker_updated_at = time.time()  # M4: stamp for prior-decay
 
     def update_tracker_mean_pnl(self, rois: dict[str, float]) -> None:
@@ -121,9 +126,9 @@ class CopyTrader:
         TrackerClient.refresh(). The edge-based Kelly seed path derives a probability
         edge from these ROIs rather than from the favorite-buyer-biased win rate.
         """
-        self._tracker_mean_pnl = {
-            normalize_address(k): v for k, v in rois.items() if normalize_address(k) not in self._demoted_traders
-        }
+        normalized = {normalize_address(k): v for k, v in rois.items()}
+        self._cached_tracker_mean_pnl = dict(normalized)
+        self._tracker_mean_pnl = {k: v for k, v in normalized.items() if k not in self._demoted_traders}
         self._tracker_updated_at = time.time()  # M4: stamp for prior-decay
 
     def is_demoted(self, address: str) -> bool:
@@ -134,6 +139,18 @@ class CopyTrader:
         Wilson bound.
         """
         return normalize_address(address) in self._demoted_traders
+
+    def _restore_tracker_priors(self, address: str) -> None:
+        """Put a reinstated wallet back on the live Kelly prior maps.
+
+        Does not stamp ``_tracker_updated_at``: restoring one wallet must not
+        reset prior-decay for the rest of the ranking.
+        """
+        addr = normalize_address(address)
+        if addr in self._cached_tracker_win_rates:
+            self._tracker_win_rates[addr] = self._cached_tracker_win_rates[addr]
+        if addr in self._cached_tracker_mean_pnl:
+            self._tracker_mean_pnl[addr] = self._cached_tracker_mean_pnl[addr]
 
     async def rehydrate_position_cache(self, open_positions: list[Position] | None = None) -> None:
         """Load all open DB positions into the in-memory cache (H11).
@@ -1190,6 +1207,7 @@ class CopyTrader:
                 )
             elif currently_demoted:
                 self._demoted_traders.discard(addr)
+                self._restore_tracker_priors(addr)
                 logger.info(
                     "Reinstating trader %s: Wilson upper=%.3f >= min_win_rate=%.3f (n=%d)",
                     addr[:10],

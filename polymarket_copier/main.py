@@ -306,8 +306,11 @@ async def run_bot(config_path: Optional[str] = None, mode: Optional[Literal["pap
                     # Drop it here or the refresh puts it back.
                     active = [t for t in new_traders if not copier.is_demoted(t.stats.address)]
                     await monitor.set_wallets([t.stats.address for t in active])
-                    copier.update_tracker_win_rates({t.stats.address: t.stats.win_rate for t in active})
-                    copier.update_tracker_mean_pnl({t.stats.address: t.stats.mean_pnl for t in active})
+                    # Pass the full ranking so a later reinstatement can restore
+                    # Kelly priors. update_* still drops currently demoted wallets
+                    # from the live maps.
+                    copier.update_tracker_win_rates({t.stats.address: t.stats.win_rate for t in new_traders})
+                    copier.update_tracker_mean_pnl({t.stats.address: t.stats.mean_pnl for t in new_traders})
                     _update_tracker_metrics(tracker)
                     logger.info("Rebalanced: now tracking %d wallets", len(monitor._wallets))
             demoted = await copier.check_trader_demotion()

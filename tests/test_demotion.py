@@ -300,3 +300,35 @@ class TestWilsonDemotionAndReinstatement:
         rebalance = source.split("async def rebalance_loop", 1)[1]
         assert "tracker.top_wallet_addresses()" in rebalance
         assert "is_demoted(" in rebalance
+
+    async def test_reinstatement_restores_kelly_priors_before_next_copy(self, copier, portfolio, risk):
+        """Demotion pops Kelly priors; reinstatement must put them back.
+
+        Reproduces the kelly_enabled path: sample stays below kelly_min_trades,
+        so a missing _tracker_mean_pnl entry would silently fall back to flat size.
+        """
+        copier.update_tracker_win_rates({"0xwhale": 0.62, "0xkeep": 0.70})
+        copier.update_tracker_mean_pnl({"0xwhale": 0.11, "0xkeep": 0.08})
+        await _seed_closed_copies(portfolio, risk, "0xwhale", 10, 0.40, "kelly-loss")
+
+        await copier.check_trader_demotion()
+        assert copier.is_demoted("0xwhale")
+        assert "0xwhale" not in copier._tracker_win_rates
+        assert "0xwhale" not in copier._tracker_mean_pnl
+
+        # A leaderboard refresh while the wallet is demoted must keep the cached
+        # ranking so reinstatement can restore the same priors.
+        copier.update_tracker_win_rates({"0xWHALE": 0.62, "0xkeep": 0.70})
+        copier.update_tracker_mean_pnl({"0xWHALE": 0.11, "0xkeep": 0.08})
+        assert "0xwhale" not in copier._tracker_win_rates
+        assert "0xwhale" not in copier._tracker_mean_pnl
+
+        await _seed_closed_copies(portfolio, risk, "0xwhale", 6, 0.80, "kelly-win")
+        await copier.check_trader_demotion()
+
+        assert not copier.is_demoted("0xwhale")
+        assert copier._tracker_win_rates["0xwhale"] == 0.62
+        assert copier._tracker_mean_pnl["0xwhale"] == 0.11
+        win_rate, sample = await portfolio.get_trader_win_rate("0xwhale")
+        assert sample < copier.config.copy_trading.kelly_min_trades
+        assert win_rate == pytest.approx(6 / 16)
