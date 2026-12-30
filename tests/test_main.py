@@ -476,4 +476,3 @@ async def test_restart_legacy_null_reserved_falls_back_to_entry_notional(tmp_pat
     restored = await _run_bot_until_monitor(tmp_path, monkeypatch)
     assert len(restored) == 1
     assert float(restored[0]) == pytest.approx(50.0)
-
