@@ -267,6 +267,21 @@ class TestExposureAccounting:
         assert rm.trader_exposure("0xa") == 0.0
         assert rm.bankroll == pytest.approx(1_010.0)
 
+    async def test_record_exit_releases_reserved_notional_after_fill_mutation(self):
+        """DD-03: H5 overwrites entry_price with the fill, but record_exit must
+        still release the pre-fill reservation stored on the position."""
+        rm = _rm(bankroll=1_000, max_market_exposure_pct=1.0, max_trader_allocation=1.0)
+        first = await rm.build_position("p1", "mkt", "tok", "0xa", entry_price=0.5, size_shares=100)
+        second = await rm.build_position("p2", "mkt", "tok", "0xa", entry_price=0.5, size_shares=100)
+        first.entry_price = 0.55
+        await rm.record_exit(first, exit_price=0.6, reason=ExitReason.TAKE_PROFIT)
+        assert rm.market_exposure("mkt") == pytest.approx(50.0)
+        assert rm.trader_exposure("0xa") == pytest.approx(50.0)
+        second.entry_price = 0.45
+        await rm.record_exit(second, exit_price=0.5, reason=ExitReason.TAKE_PROFIT)
+        assert rm.market_exposure("mkt") == 0.0
+        assert rm.trader_exposure("0xa") == 0.0
+
     async def test_release_without_trader_address_leaves_trader_allocation_reserved(self):
         """Documented footgun (CLAUDE.md failure-path rule): omitting
         trader_address silently leaks the per-trader allocation. Every rollback

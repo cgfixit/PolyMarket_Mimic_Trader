@@ -428,6 +428,41 @@ class TestMarketExposureCap:
         await build(rm, 0.50, market_id="mkt_A", size=1_400.0)
 
     @pytest.mark.asyncio
+    async def test_fill_below_quote_releases_the_full_reservation(self, rm):
+        """DD-03: a fill cheaper than the reserved quote must not leave leftover
+        exposure after the position fully closes."""
+        pos = await build(rm, 0.50, market_id="mkt_below", size=100.0)
+        reserved = pos.reserved_usdc
+        pos.entry_price = 0.45  # fill-mutated below the reserved quote
+        await rm.record_exit(pos, exit_price=0.50)
+        assert reserved == Decimal("50.0")
+        assert rm.market_exposure("mkt_below") == 0.0
+        assert rm.trader_exposure("0xTRADER") == 0.0
+
+    @pytest.mark.asyncio
+    async def test_fill_above_quote_does_not_eat_sibling_reservation(self, rm):
+        """DD-03: releasing fill notional above the reservation used to clamp
+        into a sibling position's reserved exposure in the same market."""
+        first = await rm.build_position("p1", "mkt_above", "tok", "0xTRADER", entry_price=0.50, size_shares=100.0)
+        second = await rm.build_position("p2", "mkt_above", "tok", "0xTRADER", entry_price=0.50, size_shares=100.0)
+        first.entry_price = 0.55  # fill-mutated above the reserved quote
+        await rm.record_exit(first, exit_price=0.60)
+        assert rm.market_exposure("mkt_above") == pytest.approx(50.0)
+        assert rm.trader_exposure("0xTRADER") == pytest.approx(50.0)
+        await rm.record_exit(second, exit_price=0.60)
+        assert rm.market_exposure("mkt_above") == 0.0
+        assert rm.trader_exposure("0xTRADER") == 0.0
+
+    @pytest.mark.asyncio
+    async def test_legacy_null_reservation_falls_back_to_entry_notional(self, rm):
+        """Rows persisted before reserved_usdc existed still release entry*shares."""
+        pos = await build(rm, 0.50, market_id="mkt_legacy", size=100.0)
+        pos.reserved_usdc = None
+        pos.entry_price = 0.50
+        await rm.record_exit(pos, exit_price=0.55)
+        assert rm.market_exposure("mkt_legacy") == 0.0
+
+    @pytest.mark.asyncio
     async def test_market_exposure_accessor(self, rm):
         await build(rm, 0.50, market_id="mkt_X", size=200.0)  # $100
         assert abs(rm.market_exposure("mkt_X") - 100.0) < 0.01

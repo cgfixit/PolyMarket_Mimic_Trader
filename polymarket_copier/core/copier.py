@@ -8,6 +8,7 @@ import math
 import time
 import uuid
 from dataclasses import replace
+from decimal import Decimal
 from typing import Any
 
 from polymarket_copier.api.clob_client import (
@@ -21,7 +22,13 @@ from polymarket_copier.config import AppConfig
 from polymarket_copier.core import metrics
 from polymarket_copier.core.monitor import PriceTick, TradeEvent, TradeType
 from polymarket_copier.core.portfolio import PortfolioManager
-from polymarket_copier.core.risk_manager import ExitReason, ExposureCapError, Position, RiskManager
+from polymarket_copier.core.risk_manager import (
+    ExitReason,
+    ExposureCapError,
+    Position,
+    RiskManager,
+    reserved_exposure_usdc,
+)
 from polymarket_copier.core.sizing import kelly_size_from_edge, kelly_size_usdc, roi_to_edge
 from polymarket_copier.models.types import Order
 from polymarket_copier.utils.addresses import normalize_address
@@ -171,6 +178,7 @@ class CopyTrader:
         for cached in self._pos_cache.get(pos.token_id, []):
             if cached.position_id == pos.position_id:
                 cached.size_shares = pos.size_shares
+                cached.reserved_usdc = pos.reserved_usdc
                 return
         logger.warning(
             "Position %s not found in cache for token %s - may indicate cache desync",
@@ -608,7 +616,7 @@ class CopyTrader:
                 self._remove_pos_from_cache(pos)
                 await self.risk.release_exposure(
                     pos.market_id,
-                    pos.entry_price * pos.size_shares,
+                    reserved_exposure_usdc(pos),
                     pos.trader_address,
                 )
                 raise
@@ -641,14 +649,14 @@ class CopyTrader:
             except InsufficientLiquidityError as e:
                 logger.info("Skip: insufficient liquidity — %s", e)
                 self._remove_pos_from_cache(pos)
-                await self.risk.release_exposure(pos.market_id, pos.entry_price * pos.size_shares, pos.trader_address)
+                await self.risk.release_exposure(pos.market_id, reserved_exposure_usdc(pos), pos.trader_address)
                 metrics.EXPOSURE_RELEASED.labels(cause="insufficient_liquidity").inc()
                 record_skip("insufficient_liquidity")
                 return
             except Exception as e:
                 logger.error("Order placement failed: %s", e)
                 self._remove_pos_from_cache(pos)
-                await self.risk.release_exposure(pos.market_id, pos.entry_price * pos.size_shares, pos.trader_address)
+                await self.risk.release_exposure(pos.market_id, reserved_exposure_usdc(pos), pos.trader_address)
                 metrics.EXPOSURE_RELEASED.labels(cause="order_failed").inc()
                 record_skip("order_failed")
                 return
@@ -661,8 +669,9 @@ class CopyTrader:
 
             # Exposure accounting basis: build_position() registered the full
             # all-in budget at the conservative expected entry price. Reconcile
-            # against that notional so release + remaining == registered exactly.
-            registered_notional = pos.entry_price * pos.size_shares
+            # against that reserved notional so release + remaining == reserved
+            # exactly, even after H5 mutates entry_price to the fill.
+            registered_notional = reserved_exposure_usdc(pos)
 
             if filled_shares <= 0.0:
                 self._remove_pos_from_cache(pos)
@@ -673,14 +682,15 @@ class CopyTrader:
                     registered_notional,
                     event.market_id[:10],
                 )
-                record_skip("no_fill", registered_notional=round(registered_notional, 2))
+                record_skip("no_fill", registered_notional=round(float(registered_notional), 2))
                 return
 
             if filled_shares < size_shares and not math.isclose(filled_shares, size_shares, rel_tol=1e-6):
-                unfilled_fraction = (size_shares - filled_shares) / size_shares
-                release_value = registered_notional * unfilled_fraction
+                unfilled_shares = Decimal(str(size_shares)) - Decimal(str(filled_shares))
+                release_value = registered_notional * unfilled_shares / Decimal(str(size_shares))
                 await self.risk.release_exposure(pos.market_id, release_value, pos.trader_address)
                 registered_notional -= release_value
+                pos.reserved_usdc = registered_notional
                 metrics.EXPOSURE_RELEASED.labels(cause="partial_fill_remainder").inc()
                 pos.size_shares = filled_shares
                 logger.info(
@@ -882,6 +892,8 @@ class CopyTrader:
                 db_pos.size_shares,
             )
             pos.size_shares = db_pos.size_shares
+        if db_pos is not None and hasattr(db_pos, "reserved_usdc"):
+            pos.reserved_usdc = db_pos.reserved_usdc
         exit_shares = pos.size_shares
         # Resolve fresh rather than caching the entry-time rate: a market's
         # published fee can change between entry and exit, and a per-market
@@ -955,7 +967,16 @@ class CopyTrader:
 
         full_fill = filled_shares >= exit_shares or math.isclose(filled_shares, exit_shares, rel_tol=1e-6)
         closed_shares = exit_shares if full_fill else filled_shares
-        closed_pos = pos if full_fill else replace(pos, size_shares=closed_shares)
+        remaining_reserved = pos.reserved_usdc
+        if full_fill:
+            closed_pos = pos
+        else:
+            closed_reserved = pos.reserved_usdc
+            if pos.reserved_usdc is not None and exit_shares > 0:
+                remaining_shares = exit_shares - closed_shares
+                remaining_reserved = pos.reserved_usdc * Decimal(str(remaining_shares)) / Decimal(str(exit_shares))
+                closed_reserved = pos.reserved_usdc - remaining_reserved
+            closed_pos = replace(pos, size_shares=closed_shares, reserved_usdc=closed_reserved)
         # C4: `AND status='open'` in close_position() is the DB-level guard that
         # prevents a double-record even if the application lock were somehow bypassed.
         pnl = await self.portfolio.close_position(
@@ -976,6 +997,7 @@ class CopyTrader:
 
         if not full_fill:
             pos.size_shares = exit_shares - closed_shares
+            pos.reserved_usdc = remaining_reserved
             self._update_pos_size_in_cache(pos)
             await self.risk.record_exit(closed_pos, avg_fill_price, reason)
             metrics.EXITS.labels(reason=reason.name).inc()
