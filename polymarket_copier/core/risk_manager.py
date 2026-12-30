@@ -49,9 +49,23 @@ _EPSILON = 1e-9
 _ZERO = Decimal("0")
 
 
-def _to_dec(x: float) -> Decimal:
+def _to_dec(x: float | Decimal) -> Decimal:
     """Convert float to Decimal via str to avoid binary float representation drift."""
+    if isinstance(x, Decimal):
+        return x
     return Decimal(str(x))
+
+
+def reserved_exposure_usdc(pos: Position) -> Decimal:
+    """Remaining reserved notional for ``pos``.
+
+    New positions carry the pre-fill reservation on ``reserved_usdc``. Legacy
+    rows loaded with a NULL column fall back to the fill-mutated product so a
+    restart can still restore *some* exposure rather than zero.
+    """
+    if pos.reserved_usdc is not None:
+        return _to_dec(pos.reserved_usdc)
+    return _to_dec(pos.entry_price * pos.size_shares)
 
 
 # ─── Enums ────────────────────────────────────────────────────────────────────
@@ -172,6 +186,10 @@ class Position:
     sl_price: Optional[float] = None
     peak_price: Optional[float] = None  # Tracks highest price since entry
     resolve_time: Optional[float] = None  # Unix timestamp of market resolution
+    # Pre-fill reserved notional still held against the exposure caps (DD-03).
+    # None means a legacy SQLite row written before the column existed; callers
+    # then fall back to entry_price * size_shares.
+    reserved_usdc: Optional[Decimal] = None
 
     def __post_init__(self):
         if self.tp_price is None:
@@ -278,6 +296,7 @@ class RiskManager:
                 sl_price=sl,
                 peak_price=entry_price,
                 resolve_time=resolve_time,
+                reserved_usdc=position_value_d,
             )
 
             self._market_exposure[market_id] = self._market_exposure.get(market_id, _ZERO) + position_value_d
@@ -428,7 +447,10 @@ class RiskManager:
             if self.bankroll > self._peak_bankroll:
                 self._peak_bankroll = self.bankroll
 
-            released_d = _to_dec(pos.entry_price * pos.size_shares)
+            # DD-03: release the remaining reserved notional, not the
+            # fill-mutated entry_price * size_shares. A full close therefore
+            # returns the books to the pre-entry total with zero drift.
+            released_d = reserved_exposure_usdc(pos)
             self._market_exposure[pos.market_id] = max(
                 _ZERO,
                 self._market_exposure.get(pos.market_id, _ZERO) - released_d,
@@ -517,7 +539,9 @@ class RiskManager:
         """Current $ allocated in a given market."""
         return float(self._market_exposure.get(market_id, _ZERO))
 
-    async def release_exposure(self, market_id: str, value: float, trader_address: Optional[str] = None) -> None:
+    async def release_exposure(
+        self, market_id: str, value: float | Decimal, trader_address: Optional[str] = None
+    ) -> None:
         """Release exposure registered by build_position() for a position that was
         never actually opened (e.g. order placement failed). Unlike record_exit,
         this does NOT touch bankroll or daily PnL — no trade occurred.
@@ -533,7 +557,7 @@ class RiskManager:
                     _ZERO, self._trader_exposure.get(trader_address, _ZERO) - value_d
                 )
 
-    def rehydrate_exposure(self, market_id: str, trader_address: str, value: float) -> None:
+    def rehydrate_exposure(self, market_id: str, trader_address: str, value: float | Decimal) -> None:
         """Restore exposure for an ALREADY-OPEN position on restart (e.g. when
         replaying open positions from the portfolio DB).
 

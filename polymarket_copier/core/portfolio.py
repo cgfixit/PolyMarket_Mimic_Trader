@@ -7,6 +7,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import List, Optional
 
 import aiosqlite
@@ -37,7 +38,8 @@ CREATE TABLE IF NOT EXISTS positions (
     exit_price      REAL,
     exit_reason     TEXT,
     realized_pnl    REAL,
-    closed_at       REAL
+    closed_at       REAL,
+    reserved_usdc   TEXT
 );
 
 -- Realized-PnL tax-lot ledger. One immutable row per disposal (position close),
@@ -86,6 +88,7 @@ class PortfolioManager:
         """Open the SQLite connection, enable WAL mode, and create the schema if absent."""
         os.makedirs(os.path.dirname(self._db_path) or ".", exist_ok=True)
         self._db = await aiosqlite.connect(self._db_path)
+        self._db.row_factory = aiosqlite.Row
         try:
             await self._db.execute("PRAGMA journal_mode=WAL;")
             await self._db.executescript(_SCHEMA)
@@ -115,6 +118,12 @@ class PortfolioManager:
         if "mode" not in columns:
             await self._db.execute("ALTER TABLE positions ADD COLUMN mode TEXT")
             logger.info("Migrated positions table: added 'mode' column (NULL for pre-existing rows)")
+        # reserved_usdc stores the remaining pre-fill reservation as a Decimal
+        # string (DD-03). NULL on legacy rows so restore/exit can fall back to
+        # entry_price * size_shares. TEXT avoids SQLite REAL rounding.
+        if "reserved_usdc" not in columns:
+            await self._db.execute("ALTER TABLE positions ADD COLUMN reserved_usdc TEXT")
+            logger.info("Migrated positions table: added 'reserved_usdc' column (NULL for pre-existing rows)")
 
     async def close(self) -> None:
         """Close the underlying SQLite connection if it is open."""
@@ -138,11 +147,13 @@ class PortfolioManager:
         db = self._require_db()
         async with self._write_lock:
             try:
+                reserved_sql = None if pos.reserved_usdc is None else str(pos.reserved_usdc)
                 await db.execute(
                     """INSERT INTO positions
                        (position_id, market_id, token_id, trader_address, entry_price,
-                        tp_price, sl_price, peak_price, size_shares, entry_time, resolve_time, status, mode)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
+                        tp_price, sl_price, peak_price, size_shares, entry_time, resolve_time, status, mode,
+                        reserved_usdc)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)""",
                     (
                         pos.position_id,
                         pos.market_id,
@@ -156,6 +167,7 @@ class PortfolioManager:
                         pos.entry_time,
                         pos.resolve_time,
                         mode,
+                        reserved_sql,
                     ),
                 )
                 await db.commit()
@@ -191,10 +203,14 @@ class PortfolioManager:
             closed_at = time.time()
             try:
                 if shares < pos.size_shares:
+                    remaining_shares = pos.size_shares - shares
+                    remaining_reserved = _remaining_reserved_after_partial(pos, remaining_shares)
+                    reserved_sql = None if remaining_reserved is None else str(remaining_reserved)
                     cur = await db.execute(
-                        """UPDATE positions SET size_shares=?, realized_pnl=COALESCE(realized_pnl, 0) + ?
+                        """UPDATE positions SET size_shares=?, realized_pnl=COALESCE(realized_pnl, 0) + ?,
+                           reserved_usdc=?
                            WHERE position_id=? AND status='open' AND size_shares=?""",
-                        (pos.size_shares - shares, pnl, position_id, pos.size_shares),
+                        (remaining_shares, pnl, reserved_sql, position_id, pos.size_shares),
                     )
                 else:
                     cur = await db.execute(
@@ -458,7 +474,26 @@ class PortfolioManager:
         )
 
 
+def _parse_reserved_usdc(raw) -> Optional[Decimal]:
+    if raw is None or raw == "":
+        return None
+    return Decimal(str(raw))
+
+
+def _remaining_reserved_after_partial(pos: Position, remaining_shares: float) -> Optional[Decimal]:
+    """Scale the persisted reservation with the shares that stay open."""
+    if pos.reserved_usdc is None or pos.size_shares <= 0:
+        return pos.reserved_usdc
+    remaining = pos.reserved_usdc * Decimal(str(remaining_shares)) / Decimal(str(pos.size_shares))
+    return remaining
+
+
 def _row_to_position(row) -> Position:
+    reserved_raw = None
+    try:
+        reserved_raw = row["reserved_usdc"]
+    except (KeyError, IndexError):
+        reserved_raw = None
     return Position(
         position_id=row[0],
         market_id=row[1],
@@ -472,4 +507,5 @@ def _row_to_position(row) -> Position:
         entry_time=row[9],
         resolve_time=row[10],
         side=Side.BUY,
+        reserved_usdc=_parse_reserved_usdc(reserved_raw),
     )

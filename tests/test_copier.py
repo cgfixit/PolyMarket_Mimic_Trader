@@ -1398,9 +1398,9 @@ class TestConcurrentExitLock:
         assert remaining.size_shares == pytest.approx(filled_shares)
         assert pos.size_shares == pytest.approx(filled_shares)
         assert copier._pos_cache[pos.token_id] == [pos]
-        assert copier.risk.market_exposure(pos.market_id) == pytest.approx(
-            initial_exposure - entry_price * filled_shares
-        )
+        # DD-03: a half exit releases half of the remaining reserved notional,
+        # not fill-mutated entry_price * closed shares.
+        assert copier.risk.market_exposure(pos.market_id) == pytest.approx(initial_exposure / 2)
         report = await copier.portfolio.realized_pnl_report()
         assert report["disposals"] == 1
         assert report["net_realized_pnl"] == pytest.approx((exit_price - entry_price) * filled_shares)
@@ -1470,3 +1470,91 @@ class TestResolvedFeeRateReachesActualFill:
         gamma.get_market_fee_rate = AsyncMock(return_value=None)  # unavailable at exit
         await copier._exit_position(pos, pos.tp_price, ExitReason.TAKE_PROFIT)
         assert await copier.portfolio.position_count() == 0  # did not error out on a missing rate
+
+
+class TestReservedNotionalAccounting:
+    """DD-03: exposure stays tied to the pre-fill reservation across fill
+    mutation, partials, and the final close."""
+
+    @pytest.mark.asyncio
+    async def test_paper_fill_above_quote_full_close_restores_zero_exposure(self, copier):
+        await copier.handle_trade_event(buy_event(price=0.50, size=100.0))
+        pos = (await copier.portfolio.get_open_positions())[0]
+        reserved = pos.reserved_usdc
+        assert reserved is not None
+        await copier._exit_position(pos, pos.tp_price, ExitReason.TAKE_PROFIT)
+        assert await copier.portfolio.position_count() == 0
+        assert copier.risk.market_exposure("mkt-a") == pytest.approx(0.0)
+        assert copier.risk.trader_exposure("0xwhale") == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
+    async def test_fill_below_quote_full_close_leaves_no_reservation(self, copier):
+        intended = 50.0 / gross_buy_fill_price(0.50, 0.005, 0.08)
+        copier.clob.place_order = AsyncMock(return_value={"status": "LIVE", "filled_size": intended, "avg_price": 0.45})
+        await copier.handle_trade_event(buy_event(price=0.50, size=100.0, market="mkt-below"))
+        pos = (await copier.portfolio.get_open_positions())[0]
+        assert pos.entry_price == pytest.approx(0.45)
+        reserved = pos.reserved_usdc
+        assert reserved is not None
+        await copier._exit_position(pos, 0.50, ExitReason.TAKE_PROFIT)
+        assert copier.risk.market_exposure("mkt-below") == pytest.approx(0.0)
+        assert copier.risk.trader_exposure("0xwhale") == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
+    async def test_fill_above_quote_does_not_consume_sibling_reservation(self, copier):
+        await copier.handle_trade_event(buy_event(price=0.50, size=100.0, market="mkt-sib", token="tok-1"))
+        first = (await copier.portfolio.get_open_positions())[0]
+        first_reserved = first.reserved_usdc
+        copier.clob.place_order = AsyncMock(
+            return_value={
+                "status": "LIVE",
+                "filled_size": first.size_shares,
+                "avg_price": 0.62,
+            }
+        )
+        await copier.handle_trade_event(
+            buy_event(price=0.50, size=100.0, market="mkt-sib", token="tok-2", wallet="0xwhale")
+        )
+        positions = await copier.portfolio.get_positions_by_token("tok-2")
+        second = positions[0]
+        assert second.entry_price == pytest.approx(0.62)
+        assert copier.risk.market_exposure("mkt-sib") == pytest.approx(float(first_reserved + second.reserved_usdc))
+        await copier._exit_position(second, 0.70, ExitReason.TAKE_PROFIT)
+        assert copier.risk.market_exposure("mkt-sib") == pytest.approx(float(first_reserved))
+        await copier._exit_position(first, 0.70, ExitReason.TAKE_PROFIT)
+        assert copier.risk.market_exposure("mkt-sib") == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
+    async def test_partial_entry_partial_exit_then_final_exit_clears_reservation(self, copier):
+        intended = 50.0 / gross_buy_fill_price(0.50, 0.005, 0.08)
+        filled = intended * 0.4
+        copier.clob.place_order = AsyncMock(return_value={"status": "LIVE", "filled_size": filled, "avg_price": 0.50})
+        await copier.handle_trade_event(buy_event(price=0.50, size=100.0, market="mkt-part"))
+        pos = (await copier.portfolio.get_open_positions())[0]
+        reserved_after_entry = pos.reserved_usdc
+        assert reserved_after_entry is not None
+        assert copier.risk.market_exposure("mkt-part") == pytest.approx(float(reserved_after_entry))
+
+        half = pos.size_shares / 2
+        copier.clob.place_order = AsyncMock(
+            return_value={"status": "LIVE", "filled_size": half, "avg_price": pos.tp_price}
+        )
+        copier.clob.place_order_with_timeout = AsyncMock(
+            return_value={"status": "LIVE", "filled_size": half, "avg_price": pos.tp_price}
+        )
+        await copier._exit_position(pos, pos.tp_price, ExitReason.TAKE_PROFIT)
+        remaining = await copier.portfolio.get_position(pos.position_id)
+        assert remaining is not None
+        assert remaining.reserved_usdc == reserved_after_entry / 2
+        assert copier.risk.market_exposure("mkt-part") == pytest.approx(float(reserved_after_entry / 2))
+
+        copier.clob.place_order = AsyncMock(
+            return_value={"status": "LIVE", "filled_size": remaining.size_shares, "avg_price": remaining.tp_price}
+        )
+        copier.clob.place_order_with_timeout = AsyncMock(
+            return_value={"status": "LIVE", "filled_size": remaining.size_shares, "avg_price": remaining.tp_price}
+        )
+        await copier._exit_position(remaining, remaining.tp_price, ExitReason.TAKE_PROFIT)
+        assert await copier.portfolio.position_count() == 0
+        assert copier.risk.market_exposure("mkt-part") == pytest.approx(0.0)
+        assert copier.risk.trader_exposure("0xwhale") == pytest.approx(0.0)
